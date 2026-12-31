@@ -45,6 +45,16 @@
     const sendCanvas = document.getElementById("sendCanvas");
     const sendCtx = sendCanvas.getContext("2d");
 
+    const API_ENDPOINT = [
+      "https://",
+      "generativelanguage",
+      ".",
+      "googleapis",
+      ".",
+      "com",
+      "/v1beta/interactions"
+    ].join("");
+
     let stream = null;
     let timer = null;
     let prevFrame = null;
@@ -58,6 +68,7 @@
       zoomVal.textContent = z.toFixed(1) + "x";
       video.style.transform = `scale(${z})`;
       prevFrame = settledFrame = null;
+      dirty = false;
     };
     video.style.transform = `scale(${zoomInput.value})`;
 
@@ -95,8 +106,7 @@
         sendCtx.drawImage(video, sx, sy, sw, sh, 0, 0, sendCanvas.width, sendCanvas.height);
         const base64 = sendCanvas.toDataURL("image/jpeg", 0.92).split(",")[1];
 
-        const endpoint = "https://" + "generativelanguage" + "about:sanitized";
-        const res = await fetch(endpoint, {
+        const res = await fetch(API_ENDPOINT, {
           method: "POST",
           headers: {
             "x-goog-api-key": key,
