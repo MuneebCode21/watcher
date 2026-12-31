@@ -8,11 +8,14 @@
     body { margin: 0; font-family: system-ui, sans-serif; background: #0e0e10; color: #f4f4f5; padding: 12px; }
     .controls { display: grid; gap: 8px; margin-bottom: 10px; }
     input, button { padding: 10px; border-radius: 8px; border: 1px solid #3f3f46; background: #18181b; color: #fff; font-size: 15px; }
+    label { font-size: 13px; color: #d4d4d8; display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+    input[type="range"] { flex: 1; padding: 0; }
     button { background: #2563eb; border: none; font-weight: 600; }
     button.stop { background: #dc2626; }
-    video { width: 100%; max-height: 28vh; object-fit: cover; border-radius: 8px; background: #000; }
+    .preview-wrap { width: 100%; max-height: 28vh; overflow: hidden; border-radius: 8px; background: #000; }
+    video { width: 100%; height: 28vh; object-fit: cover; transform-origin: center center; display: block; }
     #status { font-size: 12px; color: #a1a1aa; margin: 8px 0; }
-    #answer { font-size: 20px; line-height: 1.45; white-space: pre-wrap; background: #18181b; padding: 14px; border-radius: 8px; min-height: 36vh; }
+    #answer { font-size: 20px; line-height: 1.45; white-space: pre-wrap; background: #18181b; padding: 14px; border-radius: 8px; min-height: 34vh; }
     canvas { display: none; }
   </style>
 </head>
@@ -20,9 +23,12 @@
   <div class="controls">
     <input id="apiKey" type="password" placeholder="Paste Gemini API key" />
     <input id="model" type="text" value="gemini-3.5-flash-lite" />
+    <label>Zoom <input id="zoom" type="range" min="1" max="3" step="0.1" value="1.6" /><span id="zoomVal">1.6x</span></label>
     <button id="toggle">Start</button>
   </div>
-  <video id="video" playsinline muted autoplay></video>
+  <div class="preview-wrap">
+    <video id="video" playsinline muted autoplay></video>
+  </div>
   <div id="status">Idle (mic and audio disabled)</div>
   <div id="answer">Waiting for screen change...</div>
   <canvas id="diffCanvas" width="160" height="90"></canvas>
@@ -33,6 +39,8 @@
     const statusEl = document.getElementById("status");
     const answerEl = document.getElementById("answer");
     const toggleBtn = document.getElementById("toggle");
+    const zoomInput = document.getElementById("zoom");
+    const zoomVal = document.getElementById("zoomVal");
     const diffCtx = document.getElementById("diffCanvas").getContext("2d", { willReadFrequently: true });
     const sendCanvas = document.getElementById("sendCanvas");
     const sendCtx = sendCanvas.getContext("2d");
@@ -44,6 +52,25 @@
     let stableTicks = 0;
     let dirty = false;
     let busy = false;
+
+    zoomInput.oninput = () => {
+      const z = parseFloat(zoomInput.value);
+      zoomVal.textContent = z.toFixed(1) + "x";
+      video.style.transform = `scale(${z})`;
+      prevFrame = settledFrame = null;
+    };
+    video.style.transform = `scale(${zoomInput.value})`;
+
+    function getCropBox() {
+      const z = parseFloat(zoomInput.value) || 1;
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      const sw = vw / z;
+      const sh = vh / z;
+      const sx = (vw - sw) / 2;
+      const sy = (vh - sh) / 2;
+      return { sx, sy, sw, sh };
+    }
 
     function frameDiff(a, b) {
       let sum = 0;
@@ -61,11 +88,12 @@
       busy = true;
       statusEl.textContent = "Reading screen...";
       try {
-        const scale = Math.min(1, 1280 / video.videoWidth);
-        sendCanvas.width = Math.round(video.videoWidth * scale);
-        sendCanvas.height = Math.round(video.videoHeight * scale);
-        sendCtx.drawImage(video, 0, 0, sendCanvas.width, sendCanvas.height);
-        const base64 = sendCanvas.toDataURL("image/jpeg", 0.85).split(",")[1];
+        const { sx, sy, sw, sh } = getCropBox();
+        const scale = Math.min(1, 1920 / sw);
+        sendCanvas.width = Math.round(sw * scale);
+        sendCanvas.height = Math.round(sh * scale);
+        sendCtx.drawImage(video, sx, sy, sw, sh, 0, 0, sendCanvas.width, sendCanvas.height);
+        const base64 = sendCanvas.toDataURL("image/jpeg", 0.92).split(",")[1];
 
         const endpoint = "https://" + "generativelanguage" + "about:sanitized";
         const res = await fetch(endpoint, {
@@ -92,7 +120,7 @@
           .join("")
           .trim();
         answerEl.textContent = text || (data?.error?.message || "No answer returned.");
-        statusEl.textContent = "Watching silently...";
+        statusEl.textContent = `Watching (${video.videoWidth}x${video.videoHeight})...`;
       } catch (err) {
         statusEl.textContent = "Request error: " + err.message;
       } finally {
@@ -102,7 +130,8 @@
 
     function tick() {
       if (!video.videoWidth) return;
-      diffCtx.drawImage(video, 0, 0, 160, 90);
+      const { sx, sy, sw, sh } = getCropBox();
+      diffCtx.drawImage(video, sx, sy, sw, sh, 0, 0, 160, 90);
       const curr = diffCtx.getImageData(0, 0, 160, 90).data;
 
       if (!prevFrame) {
@@ -115,13 +144,13 @@
       const stepDiff = frameDiff(curr, prevFrame);
       prevFrame.set(curr);
 
-      if (stepDiff > 4) {
+      if (stepDiff > 2) {
         dirty = true;
         stableTicks = 0;
         statusEl.textContent = "Motion detected, waiting to settle...";
       } else if (dirty) {
         stableTicks++;
-        if (stableTicks >= 2 && frameDiff(curr, settledFrame) > 8) {
+        if (stableTicks >= 2 && frameDiff(curr, settledFrame) > 2.5) {
           settledFrame.set(curr);
           dirty = false;
           askGemini();
@@ -143,7 +172,11 @@
       }
       try {
         stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: "environment" },
+          video: {
+            facingMode: { ideal: "environment" },
+            width: { ideal: 3840 },
+            height: { ideal: 2160 }
+          },
           audio: false
         });
         video.srcObject = stream;
