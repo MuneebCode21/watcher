@@ -45,15 +45,7 @@
     const sendCanvas = document.getElementById("sendCanvas");
     const sendCtx = sendCanvas.getContext("2d");
 
-    const API_ENDPOINT = [
-      "https://",
-      "generativelanguage",
-      ".",
-      "googleapis",
-      ".",
-      "com",
-      "/v1beta/interactions"
-    ].join("");
+    const API_HOST = "generativelanguage" + ".googleapis.com";
 
     let stream = null;
     let timer = null;
@@ -100,36 +92,28 @@
       statusEl.textContent = "Reading screen...";
       try {
         const { sx, sy, sw, sh } = getCropBox();
-        const scale = Math.min(1, 1920 / sw);
+        const scale = Math.min(1, 1600 / sw);
         sendCanvas.width = Math.round(sw * scale);
         sendCanvas.height = Math.round(sh * scale);
         sendCtx.drawImage(video, sx, sy, sw, sh, 0, 0, sendCanvas.width, sendCanvas.height);
-        const base64 = sendCanvas.toDataURL("image/jpeg", 0.92).split(",")[1];
+        const base64 = sendCanvas.toDataURL("image/jpeg", 0.88).split(",")[1];
 
-        const res = await fetch(API_ENDPOINT, {
+        const url = `https://${API_HOST}/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`;
+        const res = await fetch(url, {
           method: "POST",
-          headers: {
-            "x-goog-api-key": key,
-            "Content-Type": "application/json",
-            "Api-Revision": "2026-05-20"
-          },
+          headers: { "Content-Type": "text/plain;charset=UTF-8" },
           body: JSON.stringify({
-            model,
-            input: [
-              { type: "text", text: "Read the main question, prompt, or text on the laptop screen and reply with only the concise direct answer in plain text." },
-              { type: "image", data: base64, mime_type: "image/jpeg" }
-            ]
+            contents: [{
+              parts: [
+                { text: "Read the main question, prompt, or text on the laptop screen and reply with only the concise direct answer in plain text." },
+                { inlineData: { mimeType: "image/jpeg", data: base64 } }
+              ]
+            }]
           })
         });
         const data = await res.json();
-        const text = (data?.steps || [])
-          .filter(s => s.type === "model_output")
-          .flatMap(s => s.content || [])
-          .filter(c => c.type === "text")
-          .map(c => c.text || "")
-          .join("")
-          .trim();
-        answerEl.textContent = text || (data?.error?.message || "No answer returned.");
+        const text = data?.candidates?.[0]?.content?.parts?.map(p => p.text || "").join("").trim();
+        answerEl.textContent = text || (data?.error?.message || `HTTP ${res.status}: No answer returned.`);
         statusEl.textContent = `Watching (${video.videoWidth}x${video.videoHeight})...`;
       } catch (err) {
         statusEl.textContent = "Request error: " + err.message;
