@@ -14,7 +14,7 @@
     button.stop { background: #dc2626; }
     .preview-wrap { width: 100%; max-height: 28vh; overflow: hidden; border-radius: 8px; background: #000; }
     video { width: 100%; height: 28vh; object-fit: cover; transform-origin: center center; display: block; }
-    #status { font-size: 12px; color: #a1a1aa; margin: 8px 0; }
+    #status { font-size: 12px; color: #a1a1aa; margin: 8px 0; word-break: break-all; }
     #answer { font-size: 20px; line-height: 1.45; white-space: pre-wrap; background: #18181b; padding: 14px; border-radius: 8px; min-height: 34vh; }
     canvas { display: none; }
   </style>
@@ -44,8 +44,6 @@
     const diffCtx = document.getElementById("diffCanvas").getContext("2d", { willReadFrequently: true });
     const sendCanvas = document.getElementById("sendCanvas");
     const sendCtx = sendCanvas.getContext("2d");
-
-    const API_HOST = "generativelanguage" + ".googleapis.com";
 
     let stream = null;
     let timer = null;
@@ -83,6 +81,11 @@
       return sum / ((a.length / 4) * 3);
     }
 
+    function buildUrl(model, key) {
+      const host = "generativelanguage" + ".googleapis.com";
+      return "https://" + host + "/v1beta/models/" + encodeURIComponent(model) + ":generateContent?key=" + encodeURIComponent(key);
+    }
+
     async function askGemini() {
       const key = document.getElementById("apiKey").value.trim();
       const model = document.getElementById("model").value.trim() || "gemini-3.5-flash-lite";
@@ -90,18 +93,18 @@
 
       busy = true;
       statusEl.textContent = "Reading screen...";
+      const url = buildUrl(model, key);
       try {
         const { sx, sy, sw, sh } = getCropBox();
-        const scale = Math.min(1, 1600 / sw);
+        const scale = Math.min(1, 1280 / sw);
         sendCanvas.width = Math.round(sw * scale);
         sendCanvas.height = Math.round(sh * scale);
         sendCtx.drawImage(video, sx, sy, sw, sh, 0, 0, sendCanvas.width, sendCanvas.height);
-        const base64 = sendCanvas.toDataURL("image/jpeg", 0.88).split(",")[1];
+        const base64 = sendCanvas.toDataURL("image/jpeg", 0.82).split(",")[1];
 
-        const url = `https://${API_HOST}/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`;
         const res = await fetch(url, {
           method: "POST",
-          headers: { "Content-Type": "text/plain;charset=UTF-8" },
+          headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             contents: [{
               parts: [
@@ -116,7 +119,7 @@
         answerEl.textContent = text || (data?.error?.message || `HTTP ${res.status}: No answer returned.`);
         statusEl.textContent = `Watching (${video.videoWidth}x${video.videoHeight})...`;
       } catch (err) {
-        statusEl.textContent = "Request error: " + err.message;
+        statusEl.textContent = `Request error: ${err.message} (${url.split("?")[0]})`;
       } finally {
         busy = false;
       }
@@ -168,8 +171,8 @@
         stream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: "environment" },
-            width: { ideal: 3840 },
-            height: { ideal: 2160 }
+            width: { ideal: 1920 },
+            height: { ideal: 1080 }
           },
           audio: false
         });
