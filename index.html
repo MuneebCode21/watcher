@@ -14,16 +14,16 @@
     button { background: #2563eb; border: none; font-weight: 600; }
     button.secondary { background: #3f3f46; }
     button.stop { background: #dc2626; }
-    #cropPreview { width: 100%; max-height: 28vh; object-fit: contain; border-radius: 8px; background: #000; border: 1px solid #27272a; display: block; }
+    #cropPreview { width: 100%; max-height: 25vh; object-fit: contain; border-radius: 8px; background: #000; border: 1px solid #27272a; display: block; }
     #status { font-size: 12px; color: #a1a1aa; margin: 8px 0; word-break: break-word; }
-    #answer { font-size: 18px; line-height: 1.45; white-space: pre-wrap; background: #18181b; padding: 14px; border-radius: 8px; min-height: 30vh; }
+    #answer { font-size: 18px; line-height: 1.45; white-space: pre-wrap; background: #18181b; padding: 14px; border-radius: 8px; min-height: 32vh; }
     video, canvas.hidden { display: none; }
   </style>
 </head>
 <body>
   <div class="controls">
     <input id="apiKey" type="password" placeholder="Paste Gemini API key" />
-    <input id="model" type="text" value="gemini-3.5-flash-lite" />
+    <input id="models" type="text" value="gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.6-flash,gemini-3.1-flash-lite" />
     <label>Lens Zoom <input id="hwZoom" type="range" min="1" max="3" step="0.1" value="1.3" /><span id="hwZoomVal">1.3x</span></label>
     <div class="row">
       <button id="toggle">Start</button>
@@ -32,7 +32,7 @@
   </div>
 
   <video id="video" playsinline muted autoplay></video>
-  <canvas id="cropPreview"></canvas>
+  <canvas id="cropPreview" width="360" height="228"></canvas>
   <div id="status">Idle (mic and audio disabled)</div>
   <div id="answer">Waiting for question...</div>
   <canvas id="diffCanvas" class="hidden" width="80" height="45"></canvas>
@@ -54,6 +54,7 @@
 
     let stream = null;
     let videoTrack = null;
+    let wakeLock = null;
     let timer = null;
     let prevLuma = null;
     let settledLuma = null;
@@ -61,13 +62,15 @@
     let dirty = false;
     let busy = false;
     let focusLocked = false;
+    let runId = 0;
+
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
 
     function buildUrl(model, key) {
       const host = "generativelanguage" + ".googleapis.com";
       return "https://" + host + "/v1beta/models/" + encodeURIComponent(model) + ":generateContent?key=" + encodeURIComponent(key);
     }
 
-    // Center box skips left selector (18%), right nav buttons (18%), top bar (16%), bottom bar (12%)
     function getCenterBox() {
       const vw = video.videoWidth;
       const vh = video.videoHeight;
@@ -89,7 +92,6 @@
       return out;
     }
 
-    // Ignores backlight shimmer; counts only pixels that shifted by > 18 brightness levels
     function changedPixelRatio(a, b) {
       let changed = 0;
       for (let i = 0; i < a.length; i++) {
@@ -129,115 +131,95 @@
       statusEl.textContent = focusLocked ? "Focus locked" : "Continuous focus active";
     };
 
+    async function requestWithFallback(key, base64, myRun) {
+      const modelList = document.getElementById("models").value
+        .split(",")
+        .map(m => m.trim())
+        .filter(Boolean);
+      const prompt =
+        "Ignore any left question selector, top header or end-section bar, right navigation buttons, timers, and room background. " +
+        "Read only the active multiple-choice question and all options in the center. " +
+        "Solve math, algebra, units, negations ('NOT', 'EXCEPT', 'MUST BE FALSE'), and logic conditions carefully step by step internally and double-check against every option before answering. " +
+        "Output plain text with: (1) the option letter and exact option text, and (2) 1-2 short lines showing the exact calculation or logic check.";
+
+      for (let round = 0; round < 3; round++) {
+        for (const model of modelList) {
+          if (myRun !== runId) return null;
+          statusEl.textContent = `Solving with ${model}...`;
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 18000);
+          try {
+            const payload = {
+              contents: [{
+                parts: [
+                  { text: prompt },
+                  { inlineData: { mimeType: "image/jpeg", data: base64 } }
+                ]
+              }]
+            };
+            if (model.includes("3.8") || model.includes("3.5-flash-lite")) {
+              payload.generationConfig = { thinkingConfig: { thinkingLevel: "medium" } };
+            }
+            const res = await fetch(buildUrl(model, key), {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload),
+              signal: controller.signal
+            });
+            clearTimeout(timeoutId);
+            const data = await res.json();
+            if (res.ok) {
+              const text = data?.candidates?.[0]?.content?.parts
+                ?.filter(p => !p.thought)
+                .map(p => p.text || "")
+                .join("")
+                .trim();
+              if (text) return { text, model };
+            }
+            if (res.status === 400 && payload.generationConfig) {
+              delete payload.generationConfig;
+              const retryRes = await fetch(buildUrl(model, key), {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload)
+              });
+              const retryData = await retryRes.json();
+              const retryText = retryData?.candidates?.[0]?.content?.parts
+                ?.filter(p => !p.thought)
+                .map(p => p.text || "")
+                .join("")
+                .trim();
+              if (retryRes.ok && retryText) return { text: retryText, model };
+            }
+            if (res.status !== 503 && res.status !== 429 && res.status !== 500 && res.status !== 504 && res.status !== 404) {
+              return { error: data?.error?.message || `HTTP ${res.status}` };
+            }
+          } catch (_) {
+            clearTimeout(timeoutId);
+          }
+        }
+        statusEl.textContent = `High demand spike, retrying automatically (${round + 1}/3)...`;
+        await sleep(1500 * (round + 1));
+      }
+      return { error: "All models busy right now; will retry on next screen change." };
+    }
+
     async function askGemini() {
       const key = document.getElementById("apiKey").value.trim();
-      const model = document.getElementById("model").value.trim() || "gemini-3.5-flash-lite";
       if (!key || busy || !video.videoWidth) return;
 
       busy = true;
-      statusEl.textContent = "Reading question...";
+      const myRun = runId;
       try {
         const box = getCenterBox();
-        const scale = Math.min(1, 1280 / box.sw);
+        const scale = Math.min(1, 1024 / box.sw);
         sendCanvas.width = Math.round(box.sw * scale);
         sendCanvas.height = Math.round(box.sh * scale);
         sendCtx.drawImage(video, box.sx, box.sy, box.sw, box.sh, 0, 0, sendCanvas.width, sendCanvas.height);
-        const base64 = sendCanvas.toDataURL("image/jpeg", 0.85).split(",")[1];
+        const base64 = sendCanvas.toDataURL("image/jpeg", 0.80).split(",")[1];
 
-        const res = await fetch(buildUrl(model, key), {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            contents: [{
-              parts: [
-                {
-                  text: "Ignore any left question selector, top header or end-section bar, right navigation buttons, timers, and room background. Read only the active multiple-choice question and its options in the center. Reply in plain text with: (1) the option letter and exact option text, and (2) one short sentence explaining why."
-                },
-                { inlineData: { mimeType: "image/jpeg", data: base64 } }
-              ]
-            }]
-          })
-        });
-        const data = await res.json();
-        const text = data?.candidates?.[0]?.content?.parts?.map(p => p.text || "").join("").trim();
-        answerEl.textContent = text || (data?.error?.message || `HTTP ${res.status}: No answer returned.`);
-        statusEl.textContent = `Watching (${video.videoWidth}x${video.videoHeight})`;
-      } catch (err) {
-        statusEl.textContent = "Request error: " + err.message;
+        const result = await requestWithFallback(key, base64, myRun);
+        if (!result || myRun !== runId) return;
+        answerEl.textContent = result.text || result.error;
+        statusEl.textContent = result.model ? `Ready via ${result.model}` : "Waiting for next change...";
       } finally {
-        busy = false;
-      }
-    }
-
-    function tick() {
-      if (!video.videoWidth) return;
-      const box = getCenterBox();
-      if (preview.width !== 640) {
-        preview.width = 640;
-        preview.height = Math.round(640 * (box.sh / box.sw));
-      }
-      previewCtx.drawImage(video, box.sx, box.sy, box.sw, box.sh, 0, 0, preview.width, preview.height);
-
-      const curr = grabLuma(box);
-      if (!prevLuma) {
-        prevLuma = curr;
-        settledLuma = curr.slice();
-        askGemini();
-        return;
-      }
-
-      const stepPct = changedPixelRatio(curr, prevLuma);
-      prevLuma = curr;
-
-      if (stepPct > 6) {
-        dirty = true;
-        stableTicks = 0;
-        statusEl.textContent = `Screen changing (${stepPct.toFixed(1)}%)...`;
-      } else if (dirty) {
-        stableTicks++;
-        if (stableTicks >= 1 && changedPixelRatio(curr, settledLuma) > 5) {
-          settledLuma = curr.slice();
-          dirty = false;
-          askGemini();
-        }
-      }
-    }
-
-    toggleBtn.onclick = async () => {
-      if (stream) {
-        clearInterval(timer);
-        stream.getTracks().forEach(t => t.stop());
-        stream = null;
-        videoTrack = null;
-        prevLuma = settledLuma = null;
-        dirty = false;
-        focusLocked = false;
-        lockFocusBtn.textContent = "Lock Focus";
-        toggleBtn.textContent = "Start";
-        toggleBtn.classList.remove("stop");
-        statusEl.textContent = "Stopped";
-        return;
-      }
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: { ideal: "environment" },
-            width: { ideal: 1920 },
-            height: { ideal: 1080 }
-          },
-          audio: false
-        });
-        video.srcObject = stream;
-        videoTrack = stream.getVideoTracks()[0];
-        await applyHardwareZoom(parseFloat(hwZoomInput.value));
-        toggleBtn.textContent = "Stop";
-        toggleBtn.classList.add("stop");
-        statusEl.textContent = "Watching silently...";
-        timer = setInterval(tick, 900);
-      } catch (err) {
-        statusEl.textContent = "Camera error: " + err.message;
-      }
-    };
-  </script>
-</body>
-</html>
