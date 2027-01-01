@@ -24,7 +24,7 @@
   <div class="controls">
     <input id="apiKey" type="password" placeholder="Paste Gemini API key" />
     <input id="models" type="text" value="gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.6-flash,gemini-3.1-flash-lite" />
-    <label>Lens Zoom <input id="hwZoom" type="range" min="1" max="3" step="0.1" value="1.3" /><span id="hwZoomVal">1.3x</span></label>
+    <label>Lens Zoom <input id="hwZoom" type="range" min="1" max="3" step="0.1" value="1.5" /><span id="hwZoomVal">1.5x</span></label>
     <div class="row">
       <button id="toggle">Start</button>
       <button id="lockFocus" class="secondary" type="button">Lock Focus</button>
@@ -50,12 +50,14 @@
     const hwZoomVal = document.getElementById("hwZoomVal");
     const diffCtx = document.getElementById("diffCanvas").getContext("2d", { willReadFrequently: true });
     const sendCanvas = document.getElementById("sendCanvas");
-    const sendCtx = sendCanvas.getContext("2d");
+    const sendCtx = sendCanvas.getContext("2d", { willReadFrequently: true });
 
     let stream = null;
     let videoTrack = null;
     let wakeLock = null;
-    let timer = null;
+    let checkTimer = null;
+    let rafId = null;
+    let lastPreviewMs = 0;
     let prevLuma = null;
     let settledLuma = null;
     let stableTicks = 0;
@@ -71,6 +73,7 @@
       return "https://" + host + "/v1beta/models/" + encodeURIComponent(model) + ":generateContent?key=" + encodeURIComponent(key);
     }
 
+    // Center crop skips left selector (18%), right nav buttons (18%), top bar (16%), bottom bar (12%)
     function getCenterBox() {
       const vw = video.videoWidth;
       const vh = video.videoHeight;
@@ -98,6 +101,60 @@
         if (Math.abs(a[i] - b[i]) > 18) changed++;
       }
       return (changed / a.length) * 100;
+    }
+
+    // 3-frame grayscale burst merge + percentile contrast stretch to preserve thin strokes and subscripts
+    async function captureCleanFrame(box) {
+      const scale = Math.min(1, 1280 / box.sw);
+      const w = Math.round(box.sw * scale);
+      const h = Math.round(box.sh * scale);
+      sendCanvas.width = w;
+      sendCanvas.height = h;
+
+      const frames = 3;
+      const accum = new Float32Array(w * h);
+
+      for (let f = 0; f < frames; f++) {
+        sendCtx.drawImage(video, box.sx, box.sy, box.sw, box.sh, 0, 0, w, h);
+        const data = sendCtx.getImageData(0, 0, w, h).data;
+        for (let i = 0, p = 0; i < data.length; i += 4, p++) {
+          accum[p] += data[i] * 0.299 + data[i + 1] * 0.587 + data[i + 2] * 0.114;
+        }
+        if (f < frames - 1) await sleep(90);
+      }
+
+      const hist = new Uint32Array(256);
+      const avg = new Uint8Array(w * h);
+      for (let p = 0; p < avg.length; p++) {
+        const v = Math.min(255, Math.max(0, Math.round(accum[p] / frames)));
+        avg[p] = v;
+        hist[v]++;
+      }
+
+      const total = avg.length;
+      let lo = 0;
+      let hi = 255;
+      let acc = 0;
+      for (let i = 0; i < 256; i++) {
+        acc += hist[i];
+        if (acc >= total * 0.02) { lo = i; break; }
+      }
+      acc = 0;
+      for (let i = 255; i >= 0; i--) {
+        acc += hist[i];
+        if (acc >= total * 0.02) { hi = i; break; }
+      }
+      const span = Math.max(20, hi - lo);
+
+      const out = sendCtx.createImageData(w, h);
+      const d = out.data;
+      for (let p = 0, i = 0; p < avg.length; p++, i += 4) {
+        const v = Math.min(255, Math.max(0, Math.round(((avg[p] - lo) * 255) / span)));
+        d[i] = d[i + 1] = d[i + 2] = v;
+        d[i + 3] = 255;
+      }
+      sendCtx.putImageData(out, 0, 0);
+      return sendCanvas.toDataURL("image/jpeg", 0.90).split(",")[1];
     }
 
     async function applyHardwareZoom(z) {
@@ -131,6 +188,16 @@
       statusEl.textContent = focusLocked ? "Focus locked" : "Continuous focus active";
     };
 
+    function drawPreviewLoop(ts) {
+      if (!stream) return;
+      if (video.videoWidth && !busy && ts - lastPreviewMs >= 100) {
+        lastPreviewMs = ts;
+        const box = getCenterBox();
+        previewCtx.drawImage(video, box.sx, box.sy, box.sw, box.sh, 0, 0, preview.width, preview.height);
+      }
+      rafId = requestAnimationFrame(drawPreviewLoop);
+    }
+
     async function requestWithFallback(key, base64, myRun) {
       const modelList = document.getElementById("models").value
         .split(",")
@@ -139,15 +206,16 @@
       const prompt =
         "Ignore any left question selector, top header or end-section bar, right navigation buttons, timers, and room background. " +
         "Read only the active multiple-choice question and all options in the center. " +
-        "Solve math, algebra, units, negations ('NOT', 'EXCEPT', 'MUST BE FALSE'), and logic conditions carefully step by step internally and double-check against every option before answering. " +
-        "Output plain text with: (1) the option letter and exact option text, and (2) 1-2 short lines showing the exact calculation or logic check.";
+        "For Chemistry, carefully verify every subscript, charge, state symbol, coefficient, mole ratio, and limiting reagent before computing. " +
+        "For Reasoning and Logic, list every rule and negation ('NOT', 'EXCEPT', 'LEAST', 'MUST BE FALSE') internally and test options A, B, C, and D one by one against every rule to eliminate contradictions—never pick the first plausible option. " +
+        "Output plain text with: (1) the option letter and exact option text, and (2) 1-2 short lines showing the exact calculation or rule elimination.";
 
-      for (let round = 0; round < 3; round++) {
+      for (let round = 0; round < 4; round++) {
         for (const model of modelList) {
           if (myRun !== runId) return null;
           statusEl.textContent = `Solving with ${model}...`;
           const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 18000);
+          const timeoutId = setTimeout(() => controller.abort(), 25000);
           try {
             const payload = {
               contents: [{
@@ -158,68 +226,8 @@
               }]
             };
             if (model.includes("3.8") || model.includes("3.5-flash-lite")) {
-              payload.generationConfig = { thinkingConfig: { thinkingLevel: "medium" } };
+              payload.generationConfig = { thinkingConfig: { thinkingLevel: "high" } };
             }
             const res = await fetch(buildUrl(model, key), {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(payload),
-              signal: controller.signal
-            });
-            clearTimeout(timeoutId);
-            const data = await res.json();
-            if (res.ok) {
-              const text = data?.candidates?.[0]?.content?.parts
-                ?.filter(p => !p.thought)
-                .map(p => p.text || "")
-                .join("")
-                .trim();
-              if (text) return { text, model };
-            }
-            if (res.status === 400 && payload.generationConfig) {
-              delete payload.generationConfig;
-              const retryRes = await fetch(buildUrl(model, key), {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(payload)
-              });
-              const retryData = await retryRes.json();
-              const retryText = retryData?.candidates?.[0]?.content?.parts
-                ?.filter(p => !p.thought)
-                .map(p => p.text || "")
-                .join("")
-                .trim();
-              if (retryRes.ok && retryText) return { text: retryText, model };
-            }
-            if (res.status !== 503 && res.status !== 429 && res.status !== 500 && res.status !== 504 && res.status !== 404) {
-              return { error: data?.error?.message || `HTTP ${res.status}` };
-            }
-          } catch (_) {
-            clearTimeout(timeoutId);
-          }
-        }
-        statusEl.textContent = `High demand spike, retrying automatically (${round + 1}/3)...`;
-        await sleep(1500 * (round + 1));
-      }
-      return { error: "All models busy right now; will retry on next screen change." };
-    }
-
-    async function askGemini() {
-      const key = document.getElementById("apiKey").value.trim();
-      if (!key || busy || !video.videoWidth) return;
-
-      busy = true;
-      const myRun = runId;
-      try {
-        const box = getCenterBox();
-        const scale = Math.min(1, 1024 / box.sw);
-        sendCanvas.width = Math.round(box.sw * scale);
-        sendCanvas.height = Math.round(box.sh * scale);
-        sendCtx.drawImage(video, box.sx, box.sy, box.sw, box.sh, 0, 0, sendCanvas.width, sendCanvas.height);
-        const base64 = sendCanvas.toDataURL("image/jpeg", 0.80).split(",")[1];
-
-        const result = await requestWithFallback(key, base64, myRun);
-        if (!result || myRun !== runId) return;
-        answerEl.textContent = result.text || result.error;
-        statusEl.textContent = result.model ? `Ready via ${result.model}` : "Waiting for next change...";
-      } finally {
