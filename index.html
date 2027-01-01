@@ -9,14 +9,19 @@
     .controls { display: grid; gap: 8px; margin-bottom: 10px; }
     input, button { padding: 10px; border-radius: 8px; border: 1px solid #3f3f46; background: #18181b; color: #fff; font-size: 15px; }
     .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .row3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-top: 8px; }
     label { font-size: 12px; color: #d4d4d8; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
     input[type="range"] { flex: 1; padding: 0; }
     button { background: #2563eb; border: none; font-weight: 600; }
-    button.secondary { background: #3f3f46; }
+    button.secondary { background: #3f3f46; font-size: 13px; }
     button.stop { background: #dc2626; }
-    #cropPreview { width: 100%; max-height: 25vh; object-fit: contain; border-radius: 8px; background: #000; border: 1px solid #27272a; display: block; }
+    #cropPreview { width: 100%; max-height: 24vh; object-fit: contain; border-radius: 8px; background: #000; border: 1px solid #27272a; display: block; }
     #status { font-size: 12px; color: #a1a1aa; margin: 8px 0; word-break: break-word; }
-    #answer { font-size: 18px; line-height: 1.45; white-space: pre-wrap; background: #18181b; padding: 14px; border-radius: 8px; min-height: 32vh; }
+    #answer { font-size: 18px; line-height: 1.45; white-space: pre-wrap; background: #18181b; padding: 14px; border-radius: 8px; min-height: 24vh; }
+    #historyPanel { display: none; margin-top: 10px; background: #18181b; border: 1px solid #27272a; border-radius: 8px; padding: 10px; max-height: 45vh; overflow-y: auto; }
+    .hist-item { border-bottom: 1px solid #27272a; padding: 10px 0; white-space: pre-wrap; font-size: 15px; line-height: 1.4; }
+    .hist-item:last-child { border-bottom: none; }
+    .hist-meta { font-size: 11px; color: #a1a1aa; margin-bottom: 4px; }
     video, canvas.hidden { display: none; }
   </style>
 </head>
@@ -35,6 +40,14 @@
   <canvas id="cropPreview" width="360" height="228"></canvas>
   <div id="status">Idle (mic and audio disabled)</div>
   <div id="answer">Waiting for question...</div>
+
+  <div class="row3">
+    <button id="toggleHistory" class="secondary" type="button">History (0)</button>
+    <button id="downloadLog" class="secondary" type="button">Save .txt</button>
+    <button id="clearLog" class="secondary" type="button">Clear</button>
+  </div>
+  <div id="historyPanel"></div>
+
   <canvas id="diffCanvas" class="hidden" width="80" height="45"></canvas>
   <canvas id="sendCanvas" class="hidden"></canvas>
 
@@ -46,11 +59,95 @@
     const answerEl = document.getElementById("answer");
     const toggleBtn = document.getElementById("toggle");
     const lockFocusBtn = document.getElementById("lockFocus");
+    const toggleHistoryBtn = document.getElementById("toggleHistory");
+    const historyPanel = document.getElementById("historyPanel");
     const hwZoomInput = document.getElementById("hwZoom");
     const hwZoomVal = document.getElementById("hwZoomVal");
     const diffCtx = document.getElementById("diffCanvas").getContext("2d", { willReadFrequently: true });
     const sendCanvas = document.getElementById("sendCanvas");
     const sendCtx = sendCanvas.getContext("2d", { willReadFrequently: true });
+
+    const LOG_KEY = "watcher_qa_history_v1";
+    let qaLog = [];
+    try {
+      qaLog = JSON.parse(localStorage.getItem(LOG_KEY) || "[]");
+    } catch (_) {
+      qaLog = [];
+    }
+
+    function renderHistory() {
+      toggleHistoryBtn.textContent = `History (${qaLog.length})`;
+      historyPanel.innerHTML = "";
+      if (!qaLog.length) {
+        const empty = document.createElement("div");
+        empty.className = "hist-meta";
+        empty.textContent = "No saved questions yet.";
+        historyPanel.appendChild(empty);
+        return;
+      }
+      for (let i = qaLog.length - 1; i >= 0; i--) {
+        const item = qaLog[i];
+        const card = document.createElement("div");
+        card.className = "hist-item";
+        const meta = document.createElement("div");
+        meta.className = "hist-meta";
+        meta.textContent = `#${item.n} · ${item.date} ${item.time} · ${item.model}`;
+        const body = document.createElement("div");
+        body.textContent = item.text;
+        card.appendChild(meta);
+        card.appendChild(body);
+        historyPanel.appendChild(card);
+      }
+    }
+
+    function saveEntry(model, text) {
+      const now = new Date();
+      qaLog.push({
+        n: qaLog.length + 1,
+        date: now.toLocaleDateString(),
+        time: now.toLocaleTimeString(),
+        model,
+        text
+      });
+      try {
+        localStorage.setItem(LOG_KEY, JSON.stringify(qaLog));
+      } catch (_) {}
+      renderHistory();
+    }
+
+    toggleHistoryBtn.onclick = () => {
+      const open = historyPanel.style.display === "block";
+      historyPanel.style.display = open ? "none" : "block";
+      if (!open) renderHistory();
+    };
+
+    document.getElementById("downloadLog").onclick = () => {
+      if (!qaLog.length) {
+        statusEl.textContent = "Nothing saved yet";
+        return;
+      }
+      const content = qaLog
+        .map(item => `#${item.n} [${item.date} ${item.time}] (${item.model})\n${item.text}`)
+        .join("\n\n---\n\n");
+      const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `watcher-history-${new Date().toISOString().slice(0, 10)}.txt`;
+      a.click();
+      URL.revokeObjectURL(url);
+    };
+
+    document.getElementById("clearLog").onclick = () => {
+      if (!qaLog.length) return;
+      if (!confirm("Delete all saved session history on this phone?")) return;
+      qaLog = [];
+      localStorage.removeItem(LOG_KEY);
+      renderHistory();
+      statusEl.textContent = "History cleared";
+    };
+
+    renderHistory();
 
     let stream = null;
     let videoTrack = null;
@@ -73,7 +170,6 @@
       return "https://" + host + "/v1beta/models/" + encodeURIComponent(model) + ":generateContent?key=" + encodeURIComponent(key);
     }
 
-    // Center crop skips left selector (18%), right nav buttons (18%), top bar (16%), bottom bar (12%)
     function getCenterBox() {
       const vw = video.videoWidth;
       const vh = video.videoHeight;
@@ -103,7 +199,6 @@
       return (changed / a.length) * 100;
     }
 
-    // 3-frame grayscale burst merge + percentile contrast stretch to preserve thin strokes and subscripts
     async function captureCleanFrame(box) {
       const scale = Math.min(1, 1280 / box.sw);
       const w = Math.round(box.sw * scale);
@@ -159,75 +254,3 @@
 
     async function applyHardwareZoom(z) {
       if (!videoTrack || !videoTrack.getCapabilities) return;
-      const caps = videoTrack.getCapabilities();
-      if (caps.zoom) {
-        const clamped = Math.min(caps.zoom.max, Math.max(caps.zoom.min, z));
-        await videoTrack.applyConstraints({ advanced: [{ zoom: clamped }] }).catch(() => {});
-      }
-    }
-
-    hwZoomInput.oninput = () => {
-      const z = parseFloat(hwZoomInput.value);
-      hwZoomVal.textContent = z.toFixed(1) + "x";
-      applyHardwareZoom(z);
-      prevLuma = settledLuma = null;
-      dirty = false;
-    };
-
-    lockFocusBtn.onclick = async () => {
-      if (!videoTrack || !videoTrack.getCapabilities) return;
-      const caps = videoTrack.getCapabilities();
-      if (!caps.focusMode) {
-        statusEl.textContent = "Focus lock not exposed by browser";
-        return;
-      }
-      focusLocked = !focusLocked;
-      const target = focusLocked && caps.focusMode.includes("manual") ? "manual" : "continuous";
-      await videoTrack.applyConstraints({ advanced: [{ focusMode: target }] }).catch(() => {});
-      lockFocusBtn.textContent = focusLocked ? "Unlock Focus" : "Lock Focus";
-      statusEl.textContent = focusLocked ? "Focus locked" : "Continuous focus active";
-    };
-
-    function drawPreviewLoop(ts) {
-      if (!stream) return;
-      if (video.videoWidth && !busy && ts - lastPreviewMs >= 100) {
-        lastPreviewMs = ts;
-        const box = getCenterBox();
-        previewCtx.drawImage(video, box.sx, box.sy, box.sw, box.sh, 0, 0, preview.width, preview.height);
-      }
-      rafId = requestAnimationFrame(drawPreviewLoop);
-    }
-
-    async function requestWithFallback(key, base64, myRun) {
-      const modelList = document.getElementById("models").value
-        .split(",")
-        .map(m => m.trim())
-        .filter(Boolean);
-      const prompt =
-        "Ignore any left question selector, top header or end-section bar, right navigation buttons, timers, and room background. " +
-        "Read only the active multiple-choice question and all options in the center. " +
-        "For Chemistry, carefully verify every subscript, charge, state symbol, coefficient, mole ratio, and limiting reagent before computing. " +
-        "For Reasoning and Logic, list every rule and negation ('NOT', 'EXCEPT', 'LEAST', 'MUST BE FALSE') internally and test options A, B, C, and D one by one against every rule to eliminate contradictions—never pick the first plausible option. " +
-        "Output plain text with: (1) the option letter and exact option text, and (2) 1-2 short lines showing the exact calculation or rule elimination.";
-
-      for (let round = 0; round < 4; round++) {
-        for (const model of modelList) {
-          if (myRun !== runId) return null;
-          statusEl.textContent = `Solving with ${model}...`;
-          const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 25000);
-          try {
-            const payload = {
-              contents: [{
-                parts: [
-                  { text: prompt },
-                  { inlineData: { mimeType: "image/jpeg", data: base64 } }
-                ]
-              }]
-            };
-            if (model.includes("3.8") || model.includes("3.5-flash-lite")) {
-              payload.generationConfig = { thinkingConfig: { thinkingLevel: "high" } };
-            }
-            const res = await fetch(buildUrl(model, key), {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
