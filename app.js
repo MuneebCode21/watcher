@@ -12,7 +12,7 @@ const sendCtx = sendCanvas.getContext("2d");
 
 let stream = null, videoTrack = null, wakeLock = null, checkTimer = null, retryTimer = null;
 let prevLuma = null, settledLuma = null, stableTicks = 0;
-let dirty = false, busy = false, focusLocked = false, runId = 0, preferredModel = "";
+let dirty = false, busy = false, focusLocked = false, runId = 0;
 let lastCallMs = 0;
 
 window.onerror = (msg, _src, line) => {
@@ -118,25 +118,20 @@ function scheduleRetry(myRun, delayMs) {
 }
 
 async function askTwoModels(key, base64, myRun) {
-  const raw = el("models").value.split(",").map(m => m.trim()).filter(Boolean).slice(0, 2);
-  const list = preferredModel && raw.includes(preferredModel)
-    ? [preferredModel].concat(raw.filter(m => m !== preferredModel))
-    : raw;
+  const list = el("models").value.split(",").map(m => m.trim()).filter(Boolean).slice(0, 2);
   const prompt =
     "Ignore sidebars, headers, navigation buttons, timers, and background. " +
     "Read only the active multiple-choice question and options. " +
-    "For Chemistry, verify subscripts, charges, coefficients, and limiting reagent carefully. " +
-    "For Reasoning/Logic, check every rule and negation ('NOT', 'EXCEPT', 'MUST BE FALSE') against options A, B, C, and D before choosing. " +
-    "Reply in plain text using exactly two lines:\n" +
-    "Answer: <option letter and exact option text>\n" +
-    "Why: <1-2 short sentences showing the calculation or rule check>";
+    "Test options A, B, C, and D briefly against every rule, unit, subscript, or negation ('NOT', 'EXCEPT', 'MUST BE FALSE') first, then give the final choice on the last line:\n" +
+    "Check: <1 short line eliminating wrong options>\n" +
+    "Answer: <option letter and exact option text>";
 
   for (const model of list) {
     if (myRun !== runId) return null;
     statusEl.textContent = "Solving with " + model + "...";
     const isLite = model.includes("lite");
-    const timeoutMs = isLite ? 10000 : 19000;
-    const thinkLevel = isLite ? "low" : "medium";
+    const timeoutMs = isLite ? 12000 : 22000;
+    const thinkLevel = isLite ? "medium" : "high";
     const ctrl = new AbortController();
     const tid = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
@@ -157,7 +152,7 @@ async function askTwoModels(key, base64, myRun) {
       const data = await res.json();
       if (res.ok) {
         const text = extractText(data);
-        if (text) { preferredModel = model; return { ok: true, text, model }; }
+        if (text) return { ok: true, text, model };
       }
       if (res.status === 400 && payload.generationConfig) {
         payload.generationConfig = { maxOutputTokens: 750 };
@@ -168,7 +163,7 @@ async function askTwoModels(key, base64, myRun) {
         });
         const d2 = await r2.json();
         const t2 = extractText(d2);
-        if (r2.ok && t2) { preferredModel = model; return { ok: true, text: t2, model }; }
+        if (r2.ok && t2) return { ok: true, text: t2, model };
       }
       if (res.status === 400 || res.status === 401 || res.status === 402 || res.status === 403) {
         return { ok: false, fatal: true, error: data && data.error ? data.error.message : "HTTP " + res.status };
