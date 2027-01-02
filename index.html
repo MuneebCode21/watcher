@@ -24,7 +24,7 @@
 <body>
   <div class="controls">
     <input id="apiKey" type="password" placeholder="Paste Gemini API key" />
-    <input id="models" type="text" value="gemini-3.8-flash,gemini-3.5-flash-lite" />
+    <input id="models" type="text" value="gemini-3.5-flash-lite,gemini-3.8-flash" />
     <label>Lens Zoom <input id="hwZoom" type="range" min="1" max="3" step="0.1" value="1.5" /><span id="hwZoomVal">1.5x</span></label>
     <div class="row">
       <button id="toggle" type="button">Start</button>
@@ -34,10 +34,10 @@
   <div class="stage">
     <video id="video" playsinline muted autoplay></video>
   </div>
-  <div id="status">Ready (tap Start)</div>
+  <div id="status">Ready (paste API key, then tap Start)</div>
   <div id="answer">Waiting for question...</div>
   <canvas id="diffCanvas" width="64" height="64"></canvas>
   <canvas id="sendCanvas"></canvas>
-  <script src="app.js?v=3"></script>
+  <script src="app.js?v=4"></script>
 </body>
 </html>
