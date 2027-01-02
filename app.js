@@ -19,11 +19,14 @@ window.onerror = (msg, _src, line) => {
 };
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const buildUrl = (m, k) =>
-  "https://googleapis.com" +
-  encodeURIComponent(m) +
-  ":generateContent?key=" +
-  encodeURIComponent(k);
+const buildUrl = (m, k) => [
+  "https:",
+  "",
+  "generativelanguage" + ".googleapis" + ".com",
+  "v1beta",
+  "models",
+  encodeURIComponent(m) + ":generateContent?key=" + encodeURIComponent(k)
+].join("/");
 
 function extractText(data) {
   const c = data && Array.isArray(data.candidates) ? data.candidates.at(0) : null;
@@ -31,7 +34,6 @@ function extractText(data) {
   return p.filter(x => !x.thought).map(x => x.text || "").join("").trim();
 }
 
-// Crops an upright 3:4 portrait slice from the center of whatever resolution the sensor gives
 function getPortraitCrop() {
   const vw = video.videoWidth;
   const vh = video.videoHeight;
@@ -70,13 +72,10 @@ function changedPixelRatio(a, b) {
 }
 
 function captureFrame(box) {
-  const scale = Math.min(1, 1080 / box.sh);
-  const w = Math.round(box.sw * scale);
-  const h = Math.round(box.sh * scale);
-  sendCanvas.width = w;
-  sendCanvas.height = h;
-  sendCtx.drawImage(video, box.sx, box.sy, box.sw, box.sh, 0, 0, w, h);
-  return sendCanvas.toDataURL("image/jpeg", 0.90).split(",").at(1);
+  sendCanvas.width = box.sw;
+  sendCanvas.height = box.sh;
+  sendCtx.drawImage(video, box.sx, box.sy, box.sw, box.sh, 0, 0, box.sw, box.sh);
+  return sendCanvas.toDataURL("image/jpeg", 0.92).split(",").at(1);
 }
 
 function applyHardwareZoom(z) {
@@ -112,55 +111,49 @@ async function askTwoModels(key, base64, myRun) {
   const list = preferredModel && raw.includes(preferredModel)
     ? [preferredModel].concat(raw.filter(m => m !== preferredModel))
     : raw;
-  const prompt = "Ignore any left question selector, top header or end-section bar, right navigation buttons, timers, and room background. Read only the active multiple-choice question and options in the center. For Chemistry, check subscripts, charges, coefficients, and limiting reagent carefully. For Reasoning/Logic, check every rule and negation ('NOT', 'EXCEPT', 'MUST BE FALSE') against options A, B, C, and D before choosing. Reply in plain text with: (1) the option letter and exact option text, and (2) 1-2 short lines showing the calculation or rule check.";
+  const prompt = "Ignore sidebars, headers, navigation buttons, timers, and background. Read only the active multiple-choice question and options. For Chemistry, check subscripts, charges, coefficients, and limiting reagent carefully. For Reasoning/Logic, test every rule and negation ('NOT', 'EXCEPT', 'MUST BE FALSE') against options A, B, C, and D before choosing. Reply in plain text with: (1) the option letter and exact option text, and (2) 1-2 short lines showing the calculation or rule check.";
 
-  for (let round = 0; round < 2; round++) {
-    for (const model of list) {
-      if (myRun !== runId) return null;
-      statusEl.textContent = "Solving with " + model + "...";
-      const ctrl = new AbortController();
-      const tid = setTimeout(() => ctrl.abort(), 22000);
-      try {
-        const payload = {
-          contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: "image/jpeg", data: base64 } }] }],
-          generationConfig: { thinkingConfig: { thinkingLevel: "high" }, maxOutputTokens: 260 }
-        };
-        const res = await fetch(buildUrl(model, key), {
+  for (const model of list) {
+    if (myRun !== runId) return null;
+    statusEl.textContent = "Solving with " + model + "...";
+    const ctrl = new AbortController();
+    const tid = setTimeout(() => ctrl.abort(), 12000);
+    try {
+      const payload = {
+        contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: "image/jpeg", data: base64 } }] }],
+        generationConfig: { thinkingConfig: { thinkingLevel: "medium" }, maxOutputTokens: 260 }
+      };
+      const res = await fetch(buildUrl(model, key), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: ctrl.signal
+      });
+      clearTimeout(tid);
+      const data = await res.json();
+      if (res.ok) {
+        const text = extractText(data);
+        if (text) { preferredModel = model; return { text, model }; }
+      }
+      if (res.status === 400 && payload.generationConfig) {
+        payload.generationConfig = { maxOutputTokens: 260 };
+        const r2 = await fetch(buildUrl(model, key), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-          signal: ctrl.signal
+          body: JSON.stringify(payload)
         });
-        clearTimeout(tid);
-        const data = await res.json();
-        if (res.ok) {
-          const text = extractText(data);
-          if (text) { preferredModel = model; return { text, model }; }
-        }
-        if (res.status === 400 && payload.generationConfig) {
-          payload.generationConfig = { maxOutputTokens: 260 };
-          const r2 = await fetch(buildUrl(model, key), {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload)
-          });
-          const d2 = await r2.json();
-          const t2 = extractText(d2);
-          if (r2.ok && t2) { preferredModel = model; return { text: t2, model }; }
-        }
-        if (res.status >= 400 && res.status <= 403) {
-          return { error: data && data.error ? data.error.message : "HTTP " + res.status };
-        }
-      } catch (_) {
-        clearTimeout(tid);
+        const d2 = await r2.json();
+        const t2 = extractText(d2);
+        if (r2.ok && t2) { preferredModel = model; return { text: t2, model }; }
       }
-    }
-    if (round === 0) {
-      statusEl.textContent = "Busy, retrying once in 1.5s...";
-      await sleep(1500);
+      if (res.status >= 400 && res.status <= 403) {
+        return { error: data && data.error ? data.error.message : "HTTP " + res.status };
+      }
+    } catch (_) {
+      clearTimeout(tid);
     }
   }
-  return { error: "Both models busy; will retry on next change." };
+  return { error: "Request timed out or busy; will retry on next change." };
 }
 
 async function askGemini() {
@@ -221,13 +214,19 @@ toggleBtn.onclick = async () => {
     statusEl.textContent = "Stopped";
     return;
   }
+  if (!el("apiKey").value.trim()) {
+    statusEl.textContent = "Paste your Gemini API key first";
+    return;
+  }
   statusEl.textContent = "Opening camera...";
   try {
     stream = await navigator.mediaDevices.getUserMedia({
       video: {
         facingMode: { ideal: "environment" },
-        width: { ideal: 1280 },
-        height: { ideal: 720 }
+        width: { ideal: 1920 },
+        height: { ideal: 1080 },
+        aspectRatio: { ideal: 0.75 },
+        resizeMode: "none"
       },
       audio: false
     });
