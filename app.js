@@ -11,6 +11,7 @@ const sendCanvas = el("sendCanvas");
 const sendCtx = sendCanvas.getContext("2d");
 
 let stream = null, videoTrack = null, wakeLock = null, checkTimer = null, retryTimer = null;
+let activeController = null;
 let prevLuma = null, settledLuma = null, stableTicks = 0;
 let dirty = false, busy = false, focusLocked = false, runId = 0;
 let lastCallMs = 0;
@@ -66,7 +67,7 @@ function grabLuma(box) {
 function changedPixelRatio(a, b) {
   let n = 0;
   for (let i = 0; i < a.length; i++) {
-    if (Math.abs(a[i] - b[i]) > 18) n++;
+    if (Math.abs(a[i] - b[i]) > 10) n++;
   }
   return (n / a.length) * 100;
 }
@@ -90,10 +91,21 @@ function applyHardwareZoom(z) {
   }
 }
 
+function cancelActiveRequest() {
+  runId++;
+  clearTimeout(retryTimer);
+  if (activeController) {
+    activeController.abort();
+    activeController = null;
+  }
+  busy = false;
+}
+
 hwZoomInput.oninput = () => {
   const z = parseFloat(hwZoomInput.value);
   hwZoomVal.textContent = z.toFixed(1) + "x";
   applyHardwareZoom(z);
+  cancelActiveRequest();
   prevLuma = settledLuma = null;
   dirty = false;
 };
@@ -119,6 +131,7 @@ function scheduleRetry(myRun, delayMs) {
 
 async function streamOneRequest(model, key, payload, timeoutMs, myRun) {
   const ctrl = new AbortController();
+  activeController = ctrl;
   const tid = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     const res = await fetch(buildStreamUrl(model, key), {
@@ -127,6 +140,10 @@ async function streamOneRequest(model, key, payload, timeoutMs, myRun) {
       body: JSON.stringify(payload),
       signal: ctrl.signal
     });
+    if (myRun !== runId) {
+      clearTimeout(tid);
+      return { aborted: true };
+    }
     if (!res.ok) {
       const errJson = await res.json().catch(() => null);
       clearTimeout(tid);
@@ -173,7 +190,10 @@ async function streamOneRequest(model, key, payload, timeoutMs, myRun) {
     return clean ? { ok: true, text: clean } : { ok: false, status: 500, error: "Empty response" };
   } catch (_) {
     clearTimeout(tid);
+    if (myRun !== runId) return { aborted: true };
     return { ok: false, status: 504, error: "Timeout or network drop" };
+  } finally {
+    if (activeController === ctrl) activeController = null;
   }
 }
 
@@ -194,12 +214,11 @@ async function askTwoModels(key, base64, myRun) {
     if (myRun !== runId) return null;
     statusEl.textContent = "Solving with " + model + "...";
     const isLite = model.includes("lite");
-    const timeoutMs = isLite ? 10000 : 16000;
-    const thinkLevel = isLite ? "low" : "medium";
+    const timeoutMs = isLite ? 7500 : 8500;
     const payload = {
       contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: "image/jpeg", data: base64 } }] }],
       generationConfig: {
-        thinkingConfig: { thinkingLevel: thinkLevel },
+        thinkingConfig: { thinkingLevel: "medium" },
         maxOutputTokens: 750
       }
     };
@@ -219,16 +238,16 @@ async function askTwoModels(key, base64, myRun) {
       return { ok: false, fatal: true, error: attempt.error };
     }
   }
-  return { ok: false, fatal: false, error: "Temporary spike or timeout; retrying automatically in 3.5s..." };
+  return { ok: false, fatal: false, error: "Temporary spike or timeout; retrying in 2s..." };
 }
 
 async function askGemini(candidateLuma) {
   const key = el("apiKey").value.trim();
-  if (!key || busy || !video.videoWidth) return;
+  if (!key || !video.videoWidth) return;
 
   const sinceLast = Date.now() - lastCallMs;
-  if (lastCallMs > 0 && sinceLast < 3000) {
-    scheduleRetry(runId, 3000 - sinceLast);
+  if (lastCallMs > 0 && sinceLast < 800) {
+    scheduleRetry(runId, 800 - sinceLast);
     return;
   }
 
@@ -251,16 +270,16 @@ async function askGemini(candidateLuma) {
       statusEl.textContent = result.error;
       if (!result.fatal) {
         dirty = true;
-        scheduleRetry(myRun, 3500);
+        scheduleRetry(myRun, 2000);
       }
     }
   } finally {
-    busy = false;
+    if (myRun === runId) busy = false;
   }
 }
 
 function checkScreen() {
-  if (!video.videoWidth || busy) return;
+  if (!video.videoWidth) return;
   const curr = grabLuma(getPortraitCrop());
   if (!prevLuma) {
     prevLuma = curr;
@@ -269,33 +288,33 @@ function checkScreen() {
   }
   const stepPct = changedPixelRatio(curr, prevLuma);
   prevLuma = curr;
-  if (stepPct > 6) {
+  if (stepPct > 2.5) {
+    if (busy) cancelActiveRequest();
     dirty = true;
     stableTicks = 0;
     clearTimeout(retryTimer);
     statusEl.textContent = "Screen changing (" + stepPct.toFixed(1) + "%)...";
-  } else if (dirty) {
+  } else if (dirty && !busy) {
     stableTicks++;
     const diffFromSettled = settledLuma ? changedPixelRatio(curr, settledLuma) : 100;
-    if (stableTicks >= 1 && diffFromSettled > 7) {
+    if (stableTicks >= 1 && diffFromSettled > 2) {
+
+
+
       askGemini(curr);
-    }
-  }
 }
-
+}
+}
 toggleBtn.onclick = async () => {
-  if (stream) {
-    runId++;
-    clearInterval(checkTimer);
-    clearTimeout(retryTimer);
-    stream.getTracks().forEach(t => t.stop());
-    if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
-    stream = null; videoTrack = null; prevLuma = settledLuma = null;
-    dirty = false; focusLocked = false; busy = false; lastCallMs = 0;
-    lockFocusBtn.textContent = "Lock Focus";
-
-
-  toggleBtn.textContent = "Start";
+if (stream) {
+cancelActiveRequest();
+clearInterval(checkTimer);
+stream.getTracks().forEach(t => t.stop());
+if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+stream = null; videoTrack = null; prevLuma = settledLuma = null;
+dirty = false; focusLocked = false; busy = false; lastCallMs = 0;
+lockFocusBtn.textContent = "Lock Focus";
+toggleBtn.textContent = "Start";
 toggleBtn.classList.remove("stop");
 statusEl.textContent = "Stopped";
 return;
@@ -326,7 +345,7 @@ applyHardwareZoom(parseFloat(hwZoomInput.value));
 toggleBtn.textContent = "Stop";
 toggleBtn.classList.add("stop");
 statusEl.textContent = "Watching silently...";
-checkTimer = setInterval(checkScreen, 800);
+checkTimer = setInterval(checkScreen, 700);
 } catch (err) {
 statusEl.textContent = "Camera error: " + err.name + " - " + err.message;
 }
