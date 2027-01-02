@@ -10,7 +10,7 @@ const hwZoomInput = el("hwZoom");
 const hwZoomVal = el("hwZoomVal");
 const diffCtx = el("diffCanvas").getContext("2d", { willReadFrequently: true });
 const sendCanvas = el("sendCanvas");
-const sendCtx = sendCanvas.getContext("2d", { willReadFrequently: true });
+const sendCtx = sendCanvas.getContext("2d");
 
 statusEl.textContent = "Ready (tap Start)";
 window.onerror = (msg, _src, line) => {
@@ -61,44 +61,16 @@ function changedPixelRatio(a, b) {
   return (n / a.length) * 100;
 }
 
-async function captureCleanFrame(box) {
-  const scale = Math.min(1, 1024 / box.sw);
+function captureCleanFrame(box) {
+  const scale = Math.min(1, 1280 / Math.max(box.sw, box.sh));
   const w = Math.round(box.sw * scale);
   const h = Math.round(box.sh * scale);
   sendCanvas.width = w;
   sendCanvas.height = h;
-  const frames = 2;
-  const accum = new Float32Array(w * h);
-  for (let f = 0; f < frames; f++) {
-    sendCtx.drawImage(video, box.sx, box.sy, box.sw, box.sh, 0, 0, w, h);
-    const d = sendCtx.getImageData(0, 0, w, h).data;
-    for (let i = 0, p = 0; i < d.length; i += 4, p++) {
-      accum[p] += d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114;
-    }
-    if (f < frames - 1) await sleep(60);
-  }
-  const hist = new Uint32Array(256);
-  const avg = new Uint8Array(w * h);
-  for (let p = 0; p < avg.length; p++) {
-    const v = Math.min(255, Math.max(0, Math.round(accum[p] / frames)));
-    avg[p] = v;
-    hist[v]++;
-  }
-  let lo = 0, hi = 255, acc = 0;
-  const total = avg.length;
-  for (let i = 0; i < 256; i++) { acc += hist[i]; if (acc >= total * 0.02) { lo = i; break; } }
-  acc = 0;
-  for (let i = 255; i >= 0; i--) { acc += hist[i]; if (acc >= total * 0.02) { hi = i; break; } }
-  const span = Math.max(20, hi - lo);
-  const img = sendCtx.createImageData(w, h);
-  const od = img.data;
-  for (let p = 0, i = 0; p < avg.length; p++, i += 4) {
-    const v = Math.min(255, Math.max(0, Math.round(((avg[p] - lo) * 255) / span)));
-    od[i] = od[i + 1] = od[i + 2] = v;
-    od[i + 3] = 255;
-  }
-  sendCtx.putImageData(img, 0, 0);
-  return sendCanvas.toDataURL("image/jpeg", 0.88).split(",").at(1);
+  sendCtx.filter = "grayscale(1) contrast(1.25)";
+  sendCtx.drawImage(video, box.sx, box.sy, box.sw, box.sh, 0, 0, w, h);
+  sendCtx.filter = "none";
+  return sendCanvas.toDataURL("image/jpeg", 0.90).split(",").at(1);
 }
 
 function applyHardwareZoom(z) {
@@ -200,9 +172,8 @@ async function askGemini() {
   busy = true;
   const myRun = runId;
   try {
-    statusEl.textContent = "Capturing clean frame...";
-    const base64 = await captureCleanFrame(getCenterBox());
-    if (myRun !== runId) return;
+    statusEl.textContent = "Reading question...";
+    const base64 = captureCleanFrame(getCenterBox());
     const result = await requestWithFallback(key, base64, myRun);
     if (!result || myRun !== runId) return;
     answerEl.textContent = result.text || result.error;
@@ -254,23 +225,27 @@ toggleBtn.onclick = async () => {
   }
   statusEl.textContent = "Opening camera...";
   try {
-stream = await navigator.mediaDevices.getUserMedia({
-video: { facingMode: "environment" },
-audio: false
-});
-video.srcObject = stream;
-video.play().catch(() => {});
-videoTrack = stream.getVideoTracks().at(0) || null;
-if (navigator.wakeLock) {
-navigator.wakeLock.request("screen").then(w => { wakeLock = w; }).catch(() => {});
-}
-applyHardwareZoom(parseFloat(hwZoomInput.value));
-toggleBtn.textContent = "Stop";
-toggleBtn.classList.add("stop");
-statusEl.textContent = "Watching silently...";
-rafId = requestAnimationFrame(drawPreviewLoop);
-checkTimer = setInterval(checkScreen, 1200);
-} catch (err) {
-statusEl.textContent = "Camera error: " + err.name + " - " + err.message;
-}
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: { ideal: "environment" },
+        width: { ideal: 720 },
+        height: { ideal: 1280 }
+      },
+      audio: false
+    });
+    video.srcObject = stream;
+    video.play().catch(() => {});
+    videoTrack = stream.getVideoTracks().at(0) || null;
+    if (navigator.wakeLock) {
+      navigator.wakeLock.request("screen").then(w => { wakeLock = w; }).catch(() => {});
+    }
+    applyHardwareZoom(parseFloat(hwZoomInput.value));
+    toggleBtn.textContent = "Stop";
+    toggleBtn.classList.add("stop");
+    statusEl.textContent = "Watching silently...";
+    rafId = requestAnimationFrame(drawPreviewLoop);
+    checkTimer = setInterval(checkScreen, 1200);
+  } catch (err) {
+    statusEl.textContent = "Camera error: " + err.name + " - " + err.message;
+  }
 };
