@@ -20,19 +20,19 @@ window.onerror = (msg, _src, line) => {
   statusEl.textContent = "JS error line " + line + ": " + msg;
 };
 
-const buildStreamUrl = (m, k) => [
+const buildUrl = (m, k) => [
   "https:",
   "",
   "generativelanguage" + ".googleapis" + ".com",
   "v1beta",
   "models",
-  encodeURIComponent(m) + ":streamGenerateContent?alt=sse&key=" + encodeURIComponent(k)
+  encodeURIComponent(m) + ":generateContent?key=" + encodeURIComponent(k)
 ].join("/");
 
-function extractChunkText(data) {
+function extractText(data) {
   const c = data && Array.isArray(data.candidates) ? data.candidates.at(0) : null;
   const p = c && c.content && Array.isArray(c.content.parts) ? c.content.parts : [];
-  return p.filter(x => !x.thought).map(x => x.text || "").join("");
+  return p.filter(x => !x.thought).map(x => x.text || "").join("").trim();
 }
 
 function getPortraitCrop() {
@@ -129,78 +129,36 @@ function scheduleRetry(myRun, delayMs) {
   }, delayMs);
 }
 
-async function streamOneRequest(model, key, payload, timeoutMs, myRun) {
+async function callOneModel(model, key, payload, timeoutMs, myRun) {
   const ctrl = new AbortController();
   activeController = ctrl;
   const tid = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(buildStreamUrl(model, key), {
+    const res = await fetch(buildUrl(model, key), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
       signal: ctrl.signal
     });
-    if (myRun !== runId) {
-      clearTimeout(tid);
-      return { aborted: true };
-    }
-    if (!res.ok) {
-      const errJson = await res.json().catch(() => null);
-      clearTimeout(tid);
-      return {
-        ok: false,
-        status: res.status,
-        error: errJson && errJson.error ? errJson.error.message : "HTTP " + res.status
-      };
-    }
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    let fullText = "";
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (myRun !== runId) {
-        reader.cancel().catch(() => {});
-        clearTimeout(tid);
-        return { aborted: true };
-      }
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() || "";
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith("data:")) continue;
-        const jsonStr = trimmed.slice(5).trim();
-        if (!jsonStr || jsonStr === "[DONE]") continue;
-        try {
-          const chunk = JSON.parse(jsonStr);
-          const piece = extractChunkText(chunk);
-          if (piece) {
-            fullText += piece;
-            answerEl.textContent = fullText.trimStart();
-          }
-        } catch (_) {}
-      }
-    }
-    if (buffer.trim().startsWith("data:")) {
-      const jsonStr = buffer.trim().slice(5).trim();
-      if (jsonStr && jsonStr !== "[DONE]") {
-        try {
-          const piece = extractChunkText(JSON.parse(jsonStr));
-          if (piece) fullText += piece;
-        } catch (_) {}
-      }
-    }
-    clearTimeout(tid);
-    const clean = fullText.trim();
-    return clean ? { ok: true, text: clean } : { ok: false, status: 500, error: "Empty response" };
-  } catch (_) {
+    const data = await res.json().catch(() => null);
     clearTimeout(tid);
     if (myRun !== runId) return { aborted: true };
-    return { ok: false, status: 504, error: "Timeout or network drop" };
+    if (!res.ok) {
+      const msg = data && data.error ? data.error.message : "HTTP " + res.status;
+      return { ok: false, status: res.status, error: model + " -> " + msg };
+    }
+    const text = extractText(data);
+    return text
+      ? { ok: true, text }
+      : { ok: false, status: 500, error: model + " -> Empty reply" };
+  } catch (err) {
+    clearTimeout(tid);
+    if (myRun !== runId) return { aborted: true };
+    return {
+      ok: false,
+      status: 504,
+      error: model + " -> " + (err && err.name === "AbortError" ? "Timed out" : err.message)
+    };
   } finally {
     if (activeController === ctrl) activeController = null;
   }
@@ -219,11 +177,12 @@ async function askTwoModels(key, base64, myRun) {
     "Answer: <option letter and exact option text>\n" +
     "Explanation: <1-2 crisp sentences>";
 
+  let lastErr = "Temporary spike or timeout; retrying in 2s...";
   for (const model of list) {
     if (myRun !== runId) return null;
     statusEl.textContent = "Solving with " + model + "...";
     const isLite = model.includes("lite");
-    const timeoutMs = isLite ? 8000 : 12000;
+    const timeoutMs = isLite ? 10000 : 14000;
     const payload = {
       contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: "image/jpeg", data: base64 } }] }],
       generationConfig: {
@@ -232,22 +191,24 @@ async function askTwoModels(key, base64, myRun) {
       }
     };
 
-    let attempt = await streamOneRequest(model, key, payload, timeoutMs, myRun);
+    let attempt = await callOneModel(model, key, payload, timeoutMs, myRun);
     if (attempt.aborted) return null;
     if (attempt.ok) return { ok: true, text: attempt.text, model };
+    lastErr = attempt.error;
 
     if (attempt.status === 400) {
       payload.generationConfig = { maxOutputTokens: 750 };
-      attempt = await streamOneRequest(model, key, payload, timeoutMs, myRun);
+      attempt = await callOneModel(model, key, payload, timeoutMs, myRun);
       if (attempt.aborted) return null;
       if (attempt.ok) return { ok: true, text: attempt.text, model };
+      lastErr = attempt.error;
     }
 
     if (attempt.status === 400 || attempt.status === 401 || attempt.status === 402 || attempt.status === 403) {
-      return { ok: false, fatal: true, error: attempt.error };
+      return { ok: false, fatal: true, error: lastErr };
     }
   }
-  return { ok: false, fatal: false, error: "Temporary spike or timeout; retrying in 2s..." };
+  return { ok: false, fatal: false, error: lastErr };
 }
 
 async function askGemini(candidateLuma) {
@@ -299,43 +260,42 @@ function checkScreen() {
     if (busy) cancelActiveRequest();
     dirty = true;
     stableTicks = 0;
-
-
     clearTimeout(retryTimer);
-statusEl.textContent = "Screen changing (" + stepPct.toFixed(1) + "%)...";
-} else if (dirty && !busy) {
-stableTicks++;
-const diffFromSettled = settledLuma ? changedPixelRatio(curr, settledLuma) : 100;
-if (stableTicks >= 1 && diffFromSettled > 4) {
-askGemini(curr);
+    statusEl.textContent = "Screen changing (" + stepPct.toFixed(1) + "%)...";
+  } else if (dirty && !busy) {
+    stableTicks++;
+    const diffFromSettled = settledLuma ? changedPixelRatio(curr, settledLuma) : 100;
+    if (stableTicks >= 1 && diffFromSettled > 4) {
+      askGemini(curr);
+    }
+  }
 }
-}
-}
+
 toggleBtn.onclick = async () => {
-if (stream) {
-cancelActiveRequest();
-clearInterval(checkTimer);
-stream.getTracks().forEach(t => t.stop());
-if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
-stream = null; videoTrack = null; prevLuma = settledLuma = null;
-dirty = false; focusLocked = false; busy = false; lastCallMs = 0;
-lockFocusBtn.textContent = "Lock Focus";
-toggleBtn.textContent = "Start";
-toggleBtn.classList.remove("stop");
-statusEl.textContent = "Stopped";
-return;
-}
-if (!el("apiKey").value.trim()) {
-statusEl.textContent = "Paste your Gemini API key first";
-return;
-}
-statusEl.textContent = "Opening camera...";
-try {
-stream = await navigator.mediaDevices.getUserMedia({
-video: {
-facingMode: { ideal: "environment" },
-width: { ideal: 1920 },
-height: { ideal: 1080 },
+  if (stream) {
+    cancelActiveRequest();
+    clearInterval(checkTimer);
+    stream.getTracks().forEach(t => t.stop());
+    if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+    stream = null; videoTrack = null; prevLuma = settledLuma = null;
+    dirty = false; focusLocked = false; busy = false; lastCallMs = 0;
+    lockFocusBtn.textContent = "Lock Focus";
+    toggleBtn.textContent = "Start";
+    toggleBtn.classList.remove("stop");
+    statusEl.textContent = "Stopped";
+    return;
+  }
+  if (!el("apiKey").value.trim()) {
+    statusEl.textContent = "Paste your Gemini API key first";
+    return;
+  }
+  statusEl.textContent = "Opening camera...";
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: { ideal: "environment" },
+        width: { ideal: 1920 },
+        height: { ideal: 1080 },
 aspectRatio: { ideal: 0.75 },
 resizeMode: "none"
 },
@@ -356,3 +316,5 @@ checkTimer = setInterval(checkScreen, 700);
 statusEl.textContent = "Camera error: " + err.name + " - " + err.message;
 }
 };
+
+  
