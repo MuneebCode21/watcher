@@ -231,15 +231,17 @@ async function askGemini(candidateLuma) {
     const base64 = captureFrame(box);
     const result = await askTwoModels(key, base64, myRun);
     if (!result || myRun !== runId) return;
-    if (result.ok) {
+    const isBlurry = Boolean(result.ok && result.text.toLowerCase().includes("can't read"));
+    if (result.ok && !isBlurry) {
       settledLuma = lumaSnap.slice();
       dirty = false;
       answerEl.textContent = result.text;
       statusEl.textContent = "Ready via " + result.model + " (" + box.sw + "x" + box.sh + ")";
     } else {
-      statusEl.textContent = result.error;
+      if (isBlurry) answerEl.textContent = result.text;
+      statusEl.textContent = isBlurry ? "Blurry frame, retrying in 1.8s..." : result.error;
       dirty = !result.fatal;
-      if (!result.fatal) scheduleRetry(myRun, 2000);
+      if (!result.fatal) scheduleRetry(myRun, isBlurry ? 1800 : 2000);
     }
   } finally {
     if (myRun === runId) busy = false;
@@ -251,7 +253,9 @@ function checkScreen() {
   const curr = grabLuma(getPortraitCrop());
   if (!prevLuma) {
     prevLuma = curr;
-    askGemini(curr);
+    dirty = true;
+    stableTicks = -1;
+    statusEl.textContent = "Focusing camera...";
     return;
   }
   const stepPct = changedPixelRatio(curr, prevLuma);
@@ -287,15 +291,15 @@ toggleBtn.onclick = async () => {
   }
   if (!el("apiKey").value.trim()) {
     statusEl.textContent = "Paste your Gemini API key first";
-    return;
-  }
-  statusEl.textContent = "Opening camera...";
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      video: {
-        facingMode: { ideal: "environment" },
-        width: { ideal: 1920 },
-        height: { ideal: 1080 },
+return;
+}
+statusEl.textContent = "Opening camera...";
+try {
+stream = await navigator.mediaDevices.getUserMedia({
+video: {
+facingMode: { ideal: "environment" },
+width: { ideal: 1920 },
+height: { ideal: 1080 },
 aspectRatio: { ideal: 0.75 },
 resizeMode: "none"
 },
