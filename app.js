@@ -19,19 +19,19 @@ window.onerror = (msg, _src, line) => {
   statusEl.textContent = "JS error line " + line + ": " + msg;
 };
 
-const buildUrl = (m, k) => [
+const buildStreamUrl = (m, k) => [
   "https:",
   "",
   "generativelanguage" + ".googleapis" + ".com",
   "v1beta",
   "models",
-  encodeURIComponent(m) + ":generateContent?key=" + encodeURIComponent(k)
+  encodeURIComponent(m) + ":streamGenerateContent?alt=sse&key=" + encodeURIComponent(k)
 ].join("/");
 
-function extractText(data) {
+function extractChunkText(data) {
   const c = data && Array.isArray(data.candidates) ? data.candidates.at(0) : null;
   const p = c && c.content && Array.isArray(c.content.parts) ? c.content.parts : [];
-  return p.filter(x => !x.thought).map(x => x.text || "").join("").trim();
+  return p.filter(x => !x.thought).map(x => x.text || "").join("");
 }
 
 function getPortraitCrop() {
@@ -117,59 +117,106 @@ function scheduleRetry(myRun, delayMs) {
   }, delayMs);
 }
 
+async function streamOneRequest(model, key, payload, timeoutMs, myRun) {
+  const ctrl = new AbortController();
+  const tid = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(buildStreamUrl(model, key), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: ctrl.signal
+    });
+    if (!res.ok) {
+      const errJson = await res.json().catch(() => null);
+      clearTimeout(tid);
+      return {
+        ok: false,
+        status: res.status,
+        error: errJson && errJson.error ? errJson.error.message : "HTTP " + res.status
+      };
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let fullText = "";
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (myRun !== runId) {
+        reader.cancel().catch(() => {});
+        clearTimeout(tid);
+        return { aborted: true };
+      }
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("data:")) continue;
+        const jsonStr = trimmed.slice(5).trim();
+        if (!jsonStr || jsonStr === "[DONE]") continue;
+        try {
+          const chunk = JSON.parse(jsonStr);
+          const piece = extractChunkText(chunk);
+          if (piece) {
+            fullText += piece;
+            answerEl.textContent = fullText.trimStart();
+          }
+        } catch (_) {}
+      }
+    }
+    clearTimeout(tid);
+    const clean = fullText.trim();
+    return clean ? { ok: true, text: clean } : { ok: false, status: 500, error: "Empty response" };
+  } catch (_) {
+    clearTimeout(tid);
+    return { ok: false, status: 504, error: "Timeout or network drop" };
+  }
+}
+
 async function askTwoModels(key, base64, myRun) {
   const list = el("models").value.split(",").map(m => m.trim()).filter(Boolean).slice(0, 2);
   const prompt =
     "Ignore sidebars, headers, navigation buttons, timers, and background. " +
-    "Read only the active multiple-choice question and options. " +
-    "Test options A, B, C, and D briefly against every rule, unit, subscript, or negation ('NOT', 'EXCEPT', 'MUST BE FALSE') first, then give the final choice on the last line:\n" +
-    "Check: <1 short line eliminating wrong options>\n" +
-    "Answer: <option letter and exact option text>";
+    "Read only the active multiple-choice question and all options A-D. " +
+    "If any key word, number, symbol, or option is blurry, glared, or cut off, output ONLY:\n" +
+    "Can't read or blurry\n" +
+    "Otherwise, silently check in order: (1) exact goal and any negation ('NOT', 'EXCEPT', 'LEAST', 'FALSE'), " +
+    "(2) test A, B, C, and D against every rule or number, (3) confirm the winning option satisfies all rules. " +
+    "Then output plain text with Answer first and Explanation below:\n" +
+    "Answer: <option letter and exact option text>\n" +
+    "Explanation: <1-2 crisp sentences>";
 
   for (const model of list) {
     if (myRun !== runId) return null;
     statusEl.textContent = "Solving with " + model + "...";
     const isLite = model.includes("lite");
-    const timeoutMs = isLite ? 12000 : 22000;
-    const thinkLevel = isLite ? "medium" : "high";
-    const ctrl = new AbortController();
-    const tid = setTimeout(() => ctrl.abort(), timeoutMs);
-    try {
-      const payload = {
-        contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: "image/jpeg", data: base64 } }] }],
-        generationConfig: {
-          thinkingConfig: { thinkingLevel: thinkLevel },
-          maxOutputTokens: 750
-        }
-      };
-      const res = await fetch(buildUrl(model, key), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-        signal: ctrl.signal
-      });
-      clearTimeout(tid);
-      const data = await res.json();
-      if (res.ok) {
-        const text = extractText(data);
-        if (text) return { ok: true, text, model };
+    const timeoutMs = isLite ? 10000 : 16000;
+    const thinkLevel = isLite ? "low" : "medium";
+    const payload = {
+      contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: "image/jpeg", data: base64 } }] }],
+      generationConfig: {
+        thinkingConfig: { thinkingLevel: thinkLevel },
+        maxOutputTokens: 750
       }
-      if (res.status === 400 && payload.generationConfig) {
-        payload.generationConfig = { maxOutputTokens: 750 };
-        const r2 = await fetch(buildUrl(model, key), {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload)
-        });
-        const d2 = await r2.json();
-        const t2 = extractText(d2);
-        if (r2.ok && t2) return { ok: true, text: t2, model };
-      }
-      if (res.status === 400 || res.status === 401 || res.status === 402 || res.status === 403) {
-        return { ok: false, fatal: true, error: data && data.error ? data.error.message : "HTTP " + res.status };
-      }
-    } catch (_) {
-      clearTimeout(tid);
+    };
+
+    let attempt = await streamOneRequest(model, key, payload, timeoutMs, myRun);
+    if (attempt.aborted) return null;
+    if (attempt.ok) return { ok: true, text: attempt.text, model };
+
+    if (attempt.status === 400) {
+      payload.generationConfig = { maxOutputTokens: 750 };
+      attempt = await streamOneRequest(model, key, payload, timeoutMs, myRun);
+      if (attempt.aborted) return null;
+      if (attempt.ok) return { ok: true, text: attempt.text, model };
+    }
+
+    if (attempt.status === 400 || attempt.status === 401 || attempt.status === 402 || attempt.status === 403) {
+      return { ok: false, fatal: true, error: attempt.error };
     }
   }
   return { ok: false, fatal: false, error: "Temporary spike or timeout; retrying automatically in 3.5s..." };
@@ -246,39 +293,41 @@ toggleBtn.onclick = async () => {
     stream = null; videoTrack = null; prevLuma = settledLuma = null;
     dirty = false; focusLocked = false; busy = false; lastCallMs = 0;
     lockFocusBtn.textContent = "Lock Focus";
-    toggleBtn.textContent = "Start";
-    toggleBtn.classList.remove("stop");
-    statusEl.textContent = "Stopped";
-    return;
-  }
-  if (!el("apiKey").value.trim()) {
-    statusEl.textContent = "Paste your Gemini API key first";
-    return;
-  }
-  statusEl.textContent = "Opening camera...";
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      video: {
-        facingMode: { ideal: "environment" },
-        width: { ideal: 1920 },
-        height: { ideal: 1080 },
-        aspectRatio: { ideal: 0.75 },
-        resizeMode: "none"
-      },
-      audio: false
-    });
-    video.srcObject = stream;
-    video.play().catch(() => {});
-    videoTrack = stream.getVideoTracks().at(0) || null;
-    if (navigator.wakeLock) {
-      navigator.wakeLock.request("screen").then(w => { wakeLock = w; }).catch(() => {});
-    }
-    applyHardwareZoom(parseFloat(hwZoomInput.value));
-    toggleBtn.textContent = "Stop";
-    toggleBtn.classList.add("stop");
-    statusEl.textContent = "Watching silently...";
-    checkTimer = setInterval(checkScreen, 800);
-  } catch (err) {
-    statusEl.textContent = "Camera error: " + err.name + " - " + err.message;
-  }
+
+
+  toggleBtn.textContent = "Start";
+toggleBtn.classList.remove("stop");
+statusEl.textContent = "Stopped";
+return;
+}
+if (!el("apiKey").value.trim()) {
+statusEl.textContent = "Paste your Gemini API key first";
+return;
+}
+statusEl.textContent = "Opening camera...";
+try {
+stream = await navigator.mediaDevices.getUserMedia({
+video: {
+facingMode: { ideal: "environment" },
+width: { ideal: 1920 },
+height: { ideal: 1080 },
+aspectRatio: { ideal: 0.75 },
+resizeMode: "none"
+},
+audio: false
+});
+video.srcObject = stream;
+video.play().catch(() => {});
+videoTrack = stream.getVideoTracks().at(0) || null;
+if (navigator.wakeLock) {
+navigator.wakeLock.request("screen").then(w => { wakeLock = w; }).catch(() => {});
+}
+applyHardwareZoom(parseFloat(hwZoomInput.value));
+toggleBtn.textContent = "Stop";
+toggleBtn.classList.add("stop");
+statusEl.textContent = "Watching silently...";
+checkTimer = setInterval(checkScreen, 800);
+} catch (err) {
+statusEl.textContent = "Camera error: " + err.name + " - " + err.message;
+}
 };
