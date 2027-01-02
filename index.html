@@ -167,12 +167,12 @@
       return sendCanvas.toDataURL("image/jpeg", 0.88).split(",")[1];
     }
 
-    async function applyHardwareZoom(z) {
+    function applyHardwareZoom(z) {
       if (!videoTrack || !videoTrack.getCapabilities) return;
       const caps = videoTrack.getCapabilities();
       if (caps.zoom) {
         const clamped = Math.min(caps.zoom.max, Math.max(caps.zoom.min, z));
-        await videoTrack.applyConstraints({ advanced: [{ zoom: clamped }] }).catch(() => {});
+        videoTrack.applyConstraints({ advanced: [{ zoom: clamped }] }).catch(() => {});
       }
     }
 
@@ -349,28 +349,26 @@ return;
 }
 try {
 stream = await navigator.mediaDevices.getUserMedia({
-video: {
-facingMode: { ideal: "environment" },
-width: { ideal: 1280 },
-height: { ideal: 720 },
-frameRate: { ideal: 15, max: 20 }
-},
+video: { facingMode: "environment" },
 audio: false
 });
 video.srcObject = stream;
+await video.play().catch(() => {});
 videoTrack = stream.getVideoTracks().at(0) || null;
 if (navigator.wakeLock) {
 wakeLock = await navigator.wakeLock.request("screen").catch(() => null);
 }
-await applyHardwareZoom(parseFloat(hwZoomInput.value));
+applyHardwareZoom(parseFloat(hwZoomInput.value));
 toggleBtn.textContent = "Stop";
 toggleBtn.classList.add("stop");
 statusEl.textContent = "Watching silently...";
 rafId = requestAnimationFrame(drawPreviewLoop);
 checkTimer = setInterval(checkScreen, 1200);
 } catch (err) {
-statusEl.textContent = "Camera error: " + err.message;
+statusEl.textContent = "Camera error: " + err.name + " - " + err.message;
 }
 };
 
 
+
+                  
