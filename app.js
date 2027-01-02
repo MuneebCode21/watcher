@@ -10,10 +10,19 @@ const diffCtx = el("diffCanvas").getContext("2d", { willReadFrequently: true });
 const sendCanvas = el("sendCanvas");
 const sendCtx = sendCanvas.getContext("2d");
 
-let stream = null, videoTrack = null, wakeLock = null, checkTimer = null, retryTimer = null;
+let stream = null;
+let videoTrack = null;
+let wakeLock = null;
+let checkTimer = null;
+let retryTimer = null;
 let activeController = null;
-let prevLuma = null, settledLuma = null, stableTicks = 0;
-let dirty = false, busy = false, focusLocked = false, runId = 0;
+let prevLuma = null;
+let settledLuma = null;
+let stableTicks = 0;
+let dirty = false;
+let busy = false;
+let focusLocked = false;
+let runId = 0;
 let lastCallMs = 0;
 
 window.onerror = (msg, _src, line) => {
@@ -35,10 +44,12 @@ function extractText(data) {
   return p.filter(x => !x.thought).map(x => x.text || "").join("").trim();
 }
 
-function getPortraitCrop() {
+function getThreeByFourPlan() {
   const vw = video.videoWidth;
   const vh = video.videoHeight;
-  const targetRatio = 3 / 4;
+  const phoneUpright = window.innerHeight >= window.innerWidth;
+  const rotate90 = phoneUpright && vw > vh;
+  const targetRatio = rotate90 ? 4 / 3 : 3 / 4;
   let sw = vw;
   let sh = vh;
   if (vw / vh > targetRatio) {
@@ -50,14 +61,28 @@ function getPortraitCrop() {
     sx: Math.round((vw - sw) / 2),
     sy: Math.round((vh - sh) / 2),
     sw,
-    sh
+    sh,
+    rotate90
   };
 }
 
-function grabLuma(box) {
-  diffCtx.drawImage(video, box.sx, box.sy, box.sw, box.sh, 0, 0, 64, 64);
-  const d = diffCtx.getImageData(0, 0, 64, 64).data;
-  const out = new Uint8Array(4096);
+function drawPlanToCanvas(ctx, plan, outW, outH) {
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  if (plan.rotate90) {
+    ctx.translate(outW, 0);
+    ctx.rotate(Math.PI / 2);
+    ctx.drawImage(video, plan.sx, plan.sy, plan.sw, plan.sh, 0, 0, outH, outW);
+  } else {
+    ctx.drawImage(video, plan.sx, plan.sy, plan.sw, plan.sh, 0, 0, outW, outH);
+  }
+  ctx.restore();
+}
+
+function grabLuma(plan) {
+  drawPlanToCanvas(diffCtx, plan, 48, 64);
+  const d = diffCtx.getImageData(0, 0, 48, 64).data;
+  const out = new Uint8Array(3072);
   for (let i = 0, p = 0; i < d.length; i += 4, p++) {
     out[p] = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8;
   }
@@ -72,14 +97,20 @@ function changedPixelRatio(a, b) {
   return (n / a.length) * 100;
 }
 
-function captureFrame(box) {
-  const scale = Math.min(1, 1920 / Math.max(box.sw, box.sh));
-  const w = Math.round(box.sw * scale);
-  const h = Math.round(box.sh * scale);
-  sendCanvas.width = w;
-  sendCanvas.height = h;
-  sendCtx.drawImage(video, box.sx, box.sy, box.sw, box.sh, 0, 0, w, h);
-  return sendCanvas.toDataURL("image/jpeg", 0.85).split(",").at(1);
+function captureFrame(plan) {
+  const uprightW = plan.rotate90 ? plan.sh : plan.sw;
+  const uprightH = plan.rotate90 ? plan.sw : plan.sh;
+  const scale = Math.min(1, 1152 / Math.max(uprightW, uprightH));
+  const outW = Math.round(uprightW * scale);
+  const outH = Math.round(uprightH * scale);
+  sendCanvas.width = outW;
+  sendCanvas.height = outH;
+  drawPlanToCanvas(sendCtx, plan, outW, outH);
+  return {
+    base64: sendCanvas.toDataURL("image/jpeg", 0.84).split(",").at(1),
+    outW,
+    outH
+  };
 }
 
 function applyHardwareZoom(z) {
@@ -113,7 +144,10 @@ hwZoomInput.oninput = () => {
 lockFocusBtn.onclick = async () => {
   if (!videoTrack || !videoTrack.getCapabilities) return;
   const caps = videoTrack.getCapabilities();
-  if (!caps.focusMode) { statusEl.textContent = "Focus lock not exposed by browser"; return; }
+  if (!caps.focusMode) {
+    statusEl.textContent = "Focus lock not exposed by browser";
+    return;
+  }
   focusLocked = !focusLocked;
   const target = focusLocked && caps.focusMode.includes("manual") ? "manual" : "continuous";
   await videoTrack.applyConstraints({ advanced: [{ focusMode: target }] }).catch(() => {});
@@ -216,8 +250,8 @@ async function askGemini(candidateLuma) {
   if (!key || !video.videoWidth) return;
 
   const sinceLast = Date.now() - lastCallMs;
-  if (lastCallMs > 0 && sinceLast < 800) {
-    scheduleRetry(runId, 800 - sinceLast);
+  if (lastCallMs > 0 && sinceLast < 1200) {
+    scheduleRetry(runId, 1200 - sinceLast);
     return;
   }
 
@@ -226,9 +260,9 @@ async function askGemini(candidateLuma) {
   lastCallMs = Date.now();
   const myRun = runId;
   try {
-    const box = getPortraitCrop();
-    const lumaSnap = candidateLuma || grabLuma(box);
-    const base64 = captureFrame(box);
+    const plan = getThreeByFourPlan();
+    const lumaSnap = candidateLuma || grabLuma(plan);
+    const { base64, outW, outH } = captureFrame(plan);
     const result = await askTwoModels(key, base64, myRun);
     if (!result || myRun !== runId) return;
     const isBlurry = Boolean(result.ok && result.text.toLowerCase().includes("can't read"));
@@ -236,12 +270,12 @@ async function askGemini(candidateLuma) {
       settledLuma = lumaSnap.slice();
       dirty = false;
       answerEl.textContent = result.text;
-      statusEl.textContent = "Ready via " + result.model + " (" + box.sw + "x" + box.sh + ")";
+      statusEl.textContent = "Ready via " + result.model + " (" + outW + "x" + outH + ")";
     } else {
       if (isBlurry) answerEl.textContent = result.text;
-      statusEl.textContent = isBlurry ? "Blurry frame, retrying in 1.8s..." : result.error;
+      statusEl.textContent = isBlurry ? "Blurry frame, retrying in 2s..." : result.error;
       dirty = !result.fatal;
-      if (!result.fatal) scheduleRetry(myRun, isBlurry ? 1800 : 2000);
+      if (!result.fatal) scheduleRetry(myRun, 2000);
     }
   } finally {
     if (myRun === runId) busy = false;
@@ -250,11 +284,11 @@ async function askGemini(candidateLuma) {
 
 function checkScreen() {
   if (!video.videoWidth) return;
-  const curr = grabLuma(getPortraitCrop());
+  const curr = grabLuma(getThreeByFourPlan());
   if (!prevLuma) {
     prevLuma = curr;
     dirty = true;
-    stableTicks = -1;
+    stableTicks = 0;
     statusEl.textContent = "Focusing camera...";
     return;
   }
@@ -269,28 +303,32 @@ function checkScreen() {
   } else if (dirty && !busy) {
     stableTicks++;
     const diffFromSettled = settledLuma ? changedPixelRatio(curr, settledLuma) : 100;
-    if (stableTicks >= 1 && diffFromSettled > 4) {
-      askGemini(curr);
-    }
-  }
+if (stableTicks >= 1 && diffFromSettled > 4) {
+askGemini(curr);
 }
-
+}
+}
 toggleBtn.onclick = async () => {
-  if (stream) {
-    cancelActiveRequest();
-    clearInterval(checkTimer);
-    stream.getTracks().forEach(t => t.stop());
-    if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
-    stream = null; videoTrack = null; prevLuma = settledLuma = null;
-    dirty = false; focusLocked = false; busy = false; lastCallMs = 0;
-    lockFocusBtn.textContent = "Lock Focus";
-    toggleBtn.textContent = "Start";
-    toggleBtn.classList.remove("stop");
-    statusEl.textContent = "Stopped";
-    return;
-  }
-  if (!el("apiKey").value.trim()) {
-    statusEl.textContent = "Paste your Gemini API key first";
+if (stream) {
+cancelActiveRequest();
+clearInterval(checkTimer);
+stream.getTracks().forEach(t => t.stop());
+if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+stream = null;
+videoTrack = null;
+prevLuma = settledLuma = null;
+dirty = false;
+focusLocked = false;
+busy = false;
+lastCallMs = 0;
+lockFocusBtn.textContent = "Lock Focus";
+toggleBtn.textContent = "Start";
+toggleBtn.classList.remove("stop");
+statusEl.textContent = "Stopped";
+return;
+}
+if (!el("apiKey").value.trim()) {
+statusEl.textContent = "Paste your Gemini API key first";
 return;
 }
 statusEl.textContent = "Opening camera...";
@@ -298,10 +336,9 @@ try {
 stream = await navigator.mediaDevices.getUserMedia({
 video: {
 facingMode: { ideal: "environment" },
-width: { ideal: 1080 },
-height: { ideal: 1920 },
-aspectRatio: { ideal: 0.75 },
-resizeMode: "none"
+width: { ideal: 960 },
+height: { ideal: 1280 },
+aspectRatio: { ideal: 0.75 }
 },
 audio: false
 });
@@ -315,7 +352,7 @@ applyHardwareZoom(parseFloat(hwZoomInput.value));
 toggleBtn.textContent = "Stop";
 toggleBtn.classList.add("stop");
 statusEl.textContent = "Watching silently...";
-checkTimer = setInterval(checkScreen, 700);
+checkTimer = setInterval(checkScreen, 1200);
 } catch (err) {
 statusEl.textContent = "Camera error: " + err.name + " - " + err.message;
 }
