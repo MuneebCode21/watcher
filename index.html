@@ -46,28 +46,41 @@
     let stream = null, videoTrack = null, wakeLock = null, checkTimer = null, rafId = null;
     let lastPreviewMs = 0, prevLuma = null, settledLuma = null, stableTicks = 0;
     let dirty = false, busy = false, focusLocked = false, runId = 0, preferredModel = "";
+
+    window.onerror = (msg, _src, line) => {
+      statusEl.textContent = "JS error line " + line + ": " + msg;
+    };
+
     const sleep = ms => new Promise(r => setTimeout(r, ms));
-    const buildUrl = (m, k) => "https://googleapis.com" + encodeURIComponent(m) + ":generateContent?key=" + encodeURIComponent(k);
+    const buildUrl = (m, k) => [
+      "https:", "", "generativelanguage" + ".googleapis" + ".com",
+      "v1beta", "models", encodeURIComponent(m) + ":generateContent?key=" + encodeURIComponent(k)
+    ].join("/");
+
     function extractText(data) {
       const c = data && Array.isArray(data.candidates) ? data.candidates.at(0) : null;
       const p = c && c.content && Array.isArray(c.content.parts) ? c.content.parts : [];
       return p.filter(x => !x.thought).map(x => x.text || "").join("").trim();
     }
+
     function getCenterBox() {
       const vw = video.videoWidth, vh = video.videoHeight;
       return { sx: Math.round(vw * 0.18), sy: Math.round(vh * 0.16), sw: Math.round(vw * 0.64), sh: Math.round(vh * 0.72) };
     }
+
     function grabLuma(box) {
       diffCtx.drawImage(video, box.sx, box.sy, box.sw, box.sh, 0, 0, 80, 45);
       const d = diffCtx.getImageData(0, 0, 80, 45).data, out = new Uint8Array(3600);
       for (let i = 0, p = 0; i < d.length; i += 4, p++) out[p] = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8;
       return out;
     }
+
     function changedPixelRatio(a, b) {
       let n = 0;
       for (let i = 0; i < a.length; i++) if (Math.abs(a[i] - b[i]) > 18) n++;
       return (n / a.length) * 100;
     }
+
     async function captureCleanFrame(box) {
       const scale = Math.min(1, 1024 / box.sw);
       const w = Math.round(box.sw * scale), h = Math.round(box.sh * scale);
@@ -96,17 +109,20 @@
       sendCtx.putImageData(img, 0, 0);
       return sendCanvas.toDataURL("image/jpeg", 0.88).split(",").at(1);
     }
+
     function applyHardwareZoom(z) {
       if (!videoTrack || !videoTrack.getCapabilities) return;
       const caps = videoTrack.getCapabilities();
       if (caps.zoom) videoTrack.applyConstraints({ advanced: [{ zoom: Math.min(caps.zoom.max, Math.max(caps.zoom.min, z)) }] }).catch(() => {});
     }
+
     hwZoomInput.oninput = () => {
       const z = parseFloat(hwZoomInput.value);
       hwZoomVal.textContent = z.toFixed(1) + "x";
       applyHardwareZoom(z);
       prevLuma = settledLuma = null; dirty = false;
     };
+
     lockFocusBtn.onclick = async () => {
       if (!videoTrack || !videoTrack.getCapabilities) return;
       const caps = videoTrack.getCapabilities();
@@ -117,6 +133,7 @@
       lockFocusBtn.textContent = focusLocked ? "Unlock Focus" : "Lock Focus";
       statusEl.textContent = focusLocked ? "Focus locked" : "Continuous focus active";
     };
+
     function drawPreviewLoop(ts) {
       if (!stream) return;
       if (video.videoWidth && !busy && ts - lastPreviewMs >= 250) {
@@ -126,6 +143,7 @@
       }
       rafId = requestAnimationFrame(drawPreviewLoop);
     }
+
     async function requestWithFallback(key, base64, myRun) {
       const raw = el("models").value.split(",").map(m => m.trim()).filter(Boolean);
       const list = preferredModel && raw.includes(preferredModel) ? [preferredModel].concat(raw.filter(m => m !== preferredModel)) : raw;
@@ -150,9 +168,12 @@
               const d2 = await r2.json(), t2 = extractText(d2);
               if (r2.ok && t2) { preferredModel = model; return { text: t2, model }; }
             }
+
+
+
             if (res.status >= 400 && res.status <= 403) return { error: data && data.error ? data.error.message : "HTTP " + res.status };
-          } catch (_) { clearTimeout(tid); }
-        }
+} catch (_) { clearTimeout(tid); }
+}
 const wait = Math.min(12000, 1000 * Math.pow(2, round)) + Math.floor(Math.random() * 600);
 statusEl.textContent = "High demand spike, retrying in " + (wait / 1000).toFixed(1) + "s (" + (round + 1) + "/4)...";
 await sleep(wait);
@@ -201,12 +222,22 @@ lockFocusBtn.textContent = "Lock Focus"; toggleBtn.textContent = "Start";
 toggleBtn.classList.remove("stop"); statusEl.textContent = "Stopped";
 return;
 }
+statusEl.textContent = "Opening camera...";
 try {
-stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+statusEl.textContent = "Camera API unavailable (must be HTTPS in Chrome)";
+return;
+}
+stream = await navigator.mediaDevices.getUserMedia({
+video: { facingMode: { ideal: "environment" } },
+audio: false
+});
 video.srcObject = stream;
-await video.play().catch(() => {});
+video.play().catch(() => {});
 videoTrack = stream.getVideoTracks().at(0) || null;
-if (navigator.wakeLock) wakeLock = await navigator.wakeLock.request("screen").catch(() => null);
+if (navigator.wakeLock) {
+navigator.wakeLock.request("screen").then(w => { wakeLock = w; }).catch(() => {});
+}
 applyHardwareZoom(parseFloat(hwZoomInput.value));
 toggleBtn.textContent = "Stop"; toggleBtn.classList.add("stop");
 statusEl.textContent = "Watching silently...";
@@ -220,3 +251,5 @@ statusEl.textContent = "Camera error: " + err.name + " - " + err.message;
   </script>
 </body>
 </html>
+
+
