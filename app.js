@@ -10,15 +10,15 @@ const diffCtx = el("diffCanvas").getContext("2d", { willReadFrequently: true });
 const sendCanvas = el("sendCanvas");
 const sendCtx = sendCanvas.getContext("2d");
 
-let stream = null, videoTrack = null, wakeLock = null, checkTimer = null;
+let stream = null, videoTrack = null, wakeLock = null, checkTimer = null, retryTimer = null;
 let prevLuma = null, settledLuma = null, stableTicks = 0;
 let dirty = false, busy = false, focusLocked = false, runId = 0, preferredModel = "";
+let lastCallMs = 0;
 
 window.onerror = (msg, _src, line) => {
   statusEl.textContent = "JS error line " + line + ": " + msg;
 };
 
-const sleep = ms => new Promise(r => setTimeout(r, ms));
 const buildUrl = (m, k) => [
   "https:",
   "",
@@ -72,10 +72,13 @@ function changedPixelRatio(a, b) {
 }
 
 function captureFrame(box) {
-  sendCanvas.width = box.sw;
-  sendCanvas.height = box.sh;
-  sendCtx.drawImage(video, box.sx, box.sy, box.sw, box.sh, 0, 0, box.sw, box.sh);
-  return sendCanvas.toDataURL("image/jpeg", 0.92).split(",").at(1);
+  const scale = Math.min(1, 960 / Math.max(box.sw, box.sh));
+  const w = Math.round(box.sw * scale);
+  const h = Math.round(box.sh * scale);
+  sendCanvas.width = w;
+  sendCanvas.height = h;
+  sendCtx.drawImage(video, box.sx, box.sy, box.sw, box.sh, 0, 0, w, h);
+  return sendCanvas.toDataURL("image/jpeg", 0.82).split(",").at(1);
 }
 
 function applyHardwareZoom(z) {
@@ -106,22 +109,43 @@ lockFocusBtn.onclick = async () => {
   statusEl.textContent = focusLocked ? "Focus locked" : "Continuous focus active";
 };
 
+function scheduleRetry(myRun, delayMs) {
+  clearTimeout(retryTimer);
+  retryTimer = setTimeout(() => {
+    if (myRun !== runId || !stream || busy) return;
+    askGemini(null);
+  }, delayMs);
+}
+
 async function askTwoModels(key, base64, myRun) {
   const raw = el("models").value.split(",").map(m => m.trim()).filter(Boolean).slice(0, 2);
   const list = preferredModel && raw.includes(preferredModel)
     ? [preferredModel].concat(raw.filter(m => m !== preferredModel))
     : raw;
-  const prompt = "Ignore sidebars, headers, navigation buttons, timers, and background. Read only the active multiple-choice question and options. For Chemistry, check subscripts, charges, coefficients, and limiting reagent carefully. For Reasoning/Logic, test every rule and negation ('NOT', 'EXCEPT', 'MUST BE FALSE') against options A, B, C, and D before choosing. Reply in plain text with: (1) the option letter and exact option text, and (2) 1-2 short lines showing the calculation or rule check.";
+  const prompt =
+    "Ignore sidebars, headers, navigation buttons, timers, and background. " +
+    "Read only the active multiple-choice question and options. " +
+    "For Chemistry, verify subscripts, charges, coefficients, and limiting reagent carefully. " +
+    "For Reasoning/Logic, check every rule and negation ('NOT', 'EXCEPT', 'MUST BE FALSE') against options A, B, C, and D before choosing. " +
+    "Reply in plain text using exactly two lines:\n" +
+    "Answer: <option letter and exact option text>\n" +
+    "Why: <1-2 short sentences showing the calculation or rule check>";
 
   for (const model of list) {
     if (myRun !== runId) return null;
     statusEl.textContent = "Solving with " + model + "...";
+    const isLite = model.includes("lite");
+    const timeoutMs = isLite ? 10000 : 19000;
+    const thinkLevel = isLite ? "low" : "medium";
     const ctrl = new AbortController();
-    const tid = setTimeout(() => ctrl.abort(), 12000);
+    const tid = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
       const payload = {
         contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: "image/jpeg", data: base64 } }] }],
-        generationConfig: { thinkingConfig: { thinkingLevel: "medium" }, maxOutputTokens: 260 }
+        generationConfig: {
+          thinkingConfig: { thinkingLevel: thinkLevel },
+          maxOutputTokens: 750
+        }
       };
       const res = await fetch(buildUrl(model, key), {
         method: "POST",
@@ -133,10 +157,10 @@ async function askTwoModels(key, base64, myRun) {
       const data = await res.json();
       if (res.ok) {
         const text = extractText(data);
-        if (text) { preferredModel = model; return { text, model }; }
+        if (text) { preferredModel = model; return { ok: true, text, model }; }
       }
       if (res.status === 400 && payload.generationConfig) {
-        payload.generationConfig = { maxOutputTokens: 260 };
+        payload.generationConfig = { maxOutputTokens: 750 };
         const r2 = await fetch(buildUrl(model, key), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -144,32 +168,50 @@ async function askTwoModels(key, base64, myRun) {
         });
         const d2 = await r2.json();
         const t2 = extractText(d2);
-        if (r2.ok && t2) { preferredModel = model; return { text: t2, model }; }
+        if (r2.ok && t2) { preferredModel = model; return { ok: true, text: t2, model }; }
       }
-      if (res.status >= 400 && res.status <= 403) {
-        return { error: data && data.error ? data.error.message : "HTTP " + res.status };
+      if (res.status === 400 || res.status === 401 || res.status === 402 || res.status === 403) {
+        return { ok: false, fatal: true, error: data && data.error ? data.error.message : "HTTP " + res.status };
       }
     } catch (_) {
       clearTimeout(tid);
     }
   }
-  return { error: "Request timed out or busy; will retry on next change." };
+  return { ok: false, fatal: false, error: "Temporary spike or timeout; retrying automatically in 3.5s..." };
 }
 
-async function askGemini() {
+async function askGemini(candidateLuma) {
   const key = el("apiKey").value.trim();
   if (!key || busy || !video.videoWidth) return;
+
+  const sinceLast = Date.now() - lastCallMs;
+  if (lastCallMs > 0 && sinceLast < 3000) {
+    scheduleRetry(runId, 3000 - sinceLast);
+    return;
+  }
+
+  clearTimeout(retryTimer);
   busy = true;
+  lastCallMs = Date.now();
   const myRun = runId;
   try {
     const box = getPortraitCrop();
+    const lumaSnap = candidateLuma || grabLuma(box);
     const base64 = captureFrame(box);
     const result = await askTwoModels(key, base64, myRun);
     if (!result || myRun !== runId) return;
-    answerEl.textContent = result.text || result.error;
-    statusEl.textContent = result.model
-      ? "Ready via " + result.model + " (" + box.sw + "x" + box.sh + ")"
-      : "Waiting for next change...";
+    if (result.ok) {
+      settledLuma = lumaSnap.slice();
+      dirty = false;
+      answerEl.textContent = result.text;
+      statusEl.textContent = "Ready via " + result.model + " (" + box.sw + "x" + box.sh + ")";
+    } else {
+      statusEl.textContent = result.error;
+      if (!result.fatal) {
+        dirty = true;
+        scheduleRetry(myRun, 3500);
+      }
+    }
   } finally {
     busy = false;
   }
@@ -180,8 +222,7 @@ function checkScreen() {
   const curr = grabLuma(getPortraitCrop());
   if (!prevLuma) {
     prevLuma = curr;
-    settledLuma = curr.slice();
-    askGemini();
+    askGemini(curr);
     return;
   }
   const stepPct = changedPixelRatio(curr, prevLuma);
@@ -189,13 +230,13 @@ function checkScreen() {
   if (stepPct > 6) {
     dirty = true;
     stableTicks = 0;
+    clearTimeout(retryTimer);
     statusEl.textContent = "Screen changing (" + stepPct.toFixed(1) + "%)...";
   } else if (dirty) {
     stableTicks++;
-    if (stableTicks >= 1 && changedPixelRatio(curr, settledLuma) > 7) {
-      settledLuma = curr.slice();
-      dirty = false;
-      askGemini();
+    const diffFromSettled = settledLuma ? changedPixelRatio(curr, settledLuma) : 100;
+    if (stableTicks >= 1 && diffFromSettled > 7) {
+      askGemini(curr);
     }
   }
 }
@@ -204,10 +245,11 @@ toggleBtn.onclick = async () => {
   if (stream) {
     runId++;
     clearInterval(checkTimer);
+    clearTimeout(retryTimer);
     stream.getTracks().forEach(t => t.stop());
     if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
     stream = null; videoTrack = null; prevLuma = settledLuma = null;
-    dirty = false; focusLocked = false;
+    dirty = false; focusLocked = false; busy = false; lastCallMs = 0;
     lockFocusBtn.textContent = "Lock Focus";
     toggleBtn.textContent = "Start";
     toggleBtn.classList.remove("stop");
@@ -240,7 +282,7 @@ toggleBtn.onclick = async () => {
     toggleBtn.textContent = "Stop";
     toggleBtn.classList.add("stop");
     statusEl.textContent = "Watching silently...";
-    checkTimer = setInterval(checkScreen, 1500);
+    checkTimer = setInterval(checkScreen, 800);
   } catch (err) {
     statusEl.textContent = "Camera error: " + err.name + " - " + err.message;
   }
