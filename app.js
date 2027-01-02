@@ -1,7 +1,5 @@
 const el = id => document.getElementById(id);
 const video = el("video");
-const preview = el("cropPreview");
-const previewCtx = preview.getContext("2d");
 const statusEl = el("status");
 const answerEl = el("answer");
 const toggleBtn = el("toggle");
@@ -12,20 +10,20 @@ const diffCtx = el("diffCanvas").getContext("2d", { willReadFrequently: true });
 const sendCanvas = el("sendCanvas");
 const sendCtx = sendCanvas.getContext("2d");
 
-statusEl.textContent = "Ready (tap Start)";
+let stream = null, videoTrack = null, wakeLock = null, checkTimer = null;
+let prevLuma = null, settledLuma = null, stableTicks = 0;
+let dirty = false, busy = false, focusLocked = false, runId = 0, preferredModel = "";
+
 window.onerror = (msg, _src, line) => {
   statusEl.textContent = "JS error line " + line + ": " + msg;
 };
 
-let stream = null, videoTrack = null, wakeLock = null, checkTimer = null, rafId = null;
-let lastPreviewMs = 0, prevLuma = null, settledLuma = null, stableTicks = 0;
-let dirty = false, busy = false, focusLocked = false, runId = 0, preferredModel = "";
-
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const buildUrl = (m, k) => [
-  "https:", "", "generativelanguage" + ".googleapis" + ".com",
-  "v1beta", "models", encodeURIComponent(m) + ":generateContent?key=" + encodeURIComponent(k)
-].join("/");
+const buildUrl = (m, k) =>
+  "https://googleapis.com" +
+  encodeURIComponent(m) +
+  ":generateContent?key=" +
+  encodeURIComponent(k);
 
 function extractText(data) {
   const c = data && Array.isArray(data.candidates) ? data.candidates.at(0) : null;
@@ -33,20 +31,30 @@ function extractText(data) {
   return p.filter(x => !x.thought).map(x => x.text || "").join("").trim();
 }
 
-function getCenterBox() {
-  const vw = video.videoWidth, vh = video.videoHeight;
+// Crops an upright 3:4 portrait slice from the center of whatever resolution the sensor gives
+function getPortraitCrop() {
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  const targetRatio = 3 / 4;
+  let sw = vw;
+  let sh = vh;
+  if (vw / vh > targetRatio) {
+    sw = Math.round(vh * targetRatio);
+  } else {
+    sh = Math.round(vw / targetRatio);
+  }
   return {
-    sx: Math.round(vw * 0.18),
-    sy: Math.round(vh * 0.16),
-    sw: Math.round(vw * 0.64),
-    sh: Math.round(vh * 0.72)
+    sx: Math.round((vw - sw) / 2),
+    sy: Math.round((vh - sh) / 2),
+    sw,
+    sh
   };
 }
 
 function grabLuma(box) {
-  diffCtx.drawImage(video, box.sx, box.sy, box.sw, box.sh, 0, 0, 80, 45);
-  const d = diffCtx.getImageData(0, 0, 80, 45).data;
-  const out = new Uint8Array(3600);
+  diffCtx.drawImage(video, box.sx, box.sy, box.sw, box.sh, 0, 0, 64, 64);
+  const d = diffCtx.getImageData(0, 0, 64, 64).data;
+  const out = new Uint8Array(4096);
   for (let i = 0, p = 0; i < d.length; i += 4, p++) {
     out[p] = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8;
   }
@@ -61,15 +69,13 @@ function changedPixelRatio(a, b) {
   return (n / a.length) * 100;
 }
 
-function captureCleanFrame(box) {
-  const scale = Math.min(1, 1280 / Math.max(box.sw, box.sh));
+function captureFrame(box) {
+  const scale = Math.min(1, 1080 / box.sh);
   const w = Math.round(box.sw * scale);
   const h = Math.round(box.sh * scale);
   sendCanvas.width = w;
   sendCanvas.height = h;
-  sendCtx.filter = "grayscale(1) contrast(1.25)";
   sendCtx.drawImage(video, box.sx, box.sy, box.sw, box.sh, 0, 0, w, h);
-  sendCtx.filter = "none";
   return sendCanvas.toDataURL("image/jpeg", 0.90).split(",").at(1);
 }
 
@@ -101,29 +107,19 @@ lockFocusBtn.onclick = async () => {
   statusEl.textContent = focusLocked ? "Focus locked" : "Continuous focus active";
 };
 
-function drawPreviewLoop(ts) {
-  if (!stream) return;
-  if (video.videoWidth && !busy && ts - lastPreviewMs >= 250) {
-    lastPreviewMs = ts;
-    const b = getCenterBox();
-    previewCtx.drawImage(video, b.sx, b.sy, b.sw, b.sh, 0, 0, preview.width, preview.height);
-  }
-  rafId = requestAnimationFrame(drawPreviewLoop);
-}
-
-async function requestWithFallback(key, base64, myRun) {
-  const raw = el("models").value.split(",").map(m => m.trim()).filter(Boolean);
+async function askTwoModels(key, base64, myRun) {
+  const raw = el("models").value.split(",").map(m => m.trim()).filter(Boolean).slice(0, 2);
   const list = preferredModel && raw.includes(preferredModel)
     ? [preferredModel].concat(raw.filter(m => m !== preferredModel))
     : raw;
-  const prompt = "Ignore any left question selector, top header or end-section bar, right navigation buttons, timers, and room background. Read only the active multiple-choice question and all options in the center. For Chemistry, verify every subscript, charge, state symbol, coefficient, mole ratio, and limiting reagent before computing. For Reasoning and Logic, list every rule and negation ('NOT', 'EXCEPT', 'LEAST', 'MUST BE FALSE') internally and test options A, B, C, and D one by one to eliminate contradictions. Output plain text with: (1) the option letter and exact option text, and (2) 1-2 short lines showing the exact calculation or rule elimination.";
+  const prompt = "Ignore any left question selector, top header or end-section bar, right navigation buttons, timers, and room background. Read only the active multiple-choice question and options in the center. For Chemistry, check subscripts, charges, coefficients, and limiting reagent carefully. For Reasoning/Logic, check every rule and negation ('NOT', 'EXCEPT', 'MUST BE FALSE') against options A, B, C, and D before choosing. Reply in plain text with: (1) the option letter and exact option text, and (2) 1-2 short lines showing the calculation or rule check.";
 
-  for (let round = 0; round < 4; round++) {
+  for (let round = 0; round < 2; round++) {
     for (const model of list) {
       if (myRun !== runId) return null;
       statusEl.textContent = "Solving with " + model + "...";
       const ctrl = new AbortController();
-      const tid = setTimeout(() => ctrl.abort(), 25000);
+      const tid = setTimeout(() => ctrl.abort(), 22000);
       try {
         const payload = {
           contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: "image/jpeg", data: base64 } }] }],
@@ -159,11 +155,12 @@ async function requestWithFallback(key, base64, myRun) {
         clearTimeout(tid);
       }
     }
-    const wait = Math.min(12000, 1000 * Math.pow(2, round)) + Math.floor(Math.random() * 600);
-    statusEl.textContent = "High demand spike, retrying in " + (wait / 1000).toFixed(1) + "s (" + (round + 1) + "/4)...";
-    await sleep(wait);
+    if (round === 0) {
+      statusEl.textContent = "Busy, retrying once in 1.5s...";
+      await sleep(1500);
+    }
   }
-  return { error: "All models busy right now; will retry on next screen change." };
+  return { error: "Both models busy; will retry on next change." };
 }
 
 async function askGemini() {
@@ -172,12 +169,14 @@ async function askGemini() {
   busy = true;
   const myRun = runId;
   try {
-    statusEl.textContent = "Reading question...";
-    const base64 = captureCleanFrame(getCenterBox());
-    const result = await requestWithFallback(key, base64, myRun);
+    const box = getPortraitCrop();
+    const base64 = captureFrame(box);
+    const result = await askTwoModels(key, base64, myRun);
     if (!result || myRun !== runId) return;
     answerEl.textContent = result.text || result.error;
-    statusEl.textContent = result.model ? "Ready via " + result.model : "Waiting for next change...";
+    statusEl.textContent = result.model
+      ? "Ready via " + result.model + " (" + box.sw + "x" + box.sh + ")"
+      : "Waiting for next change...";
   } finally {
     busy = false;
   }
@@ -185,7 +184,7 @@ async function askGemini() {
 
 function checkScreen() {
   if (!video.videoWidth || busy) return;
-  const curr = grabLuma(getCenterBox());
+  const curr = grabLuma(getPortraitCrop());
   if (!prevLuma) {
     prevLuma = curr;
     settledLuma = curr.slice();
@@ -212,7 +211,6 @@ toggleBtn.onclick = async () => {
   if (stream) {
     runId++;
     clearInterval(checkTimer);
-    cancelAnimationFrame(rafId);
     stream.getTracks().forEach(t => t.stop());
     if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
     stream = null; videoTrack = null; prevLuma = settledLuma = null;
@@ -228,8 +226,8 @@ toggleBtn.onclick = async () => {
     stream = await navigator.mediaDevices.getUserMedia({
       video: {
         facingMode: { ideal: "environment" },
-        width: { ideal: 720 },
-        height: { ideal: 1280 }
+        width: { ideal: 1280 },
+        height: { ideal: 720 }
       },
       audio: false
     });
@@ -243,8 +241,7 @@ toggleBtn.onclick = async () => {
     toggleBtn.textContent = "Stop";
     toggleBtn.classList.add("stop");
     statusEl.textContent = "Watching silently...";
-    rafId = requestAnimationFrame(drawPreviewLoop);
-    checkTimer = setInterval(checkScreen, 1200);
+    checkTimer = setInterval(checkScreen, 1500);
   } catch (err) {
     statusEl.textContent = "Camera error: " + err.name + " - " + err.message;
   }
