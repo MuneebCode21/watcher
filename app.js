@@ -67,7 +67,7 @@ function grabLuma(box) {
 function changedPixelRatio(a, b) {
   let n = 0;
   for (let i = 0; i < a.length; i++) {
-    if (Math.abs(a[i] - b[i]) > 10) n++;
+    if (Math.abs(a[i] - b[i]) > 20) n++;
   }
   return (n / a.length) * 100;
 }
@@ -185,6 +185,15 @@ async function streamOneRequest(model, key, payload, timeoutMs, myRun) {
         } catch (_) {}
       }
     }
+    if (buffer.trim().startsWith("data:")) {
+      const jsonStr = buffer.trim().slice(5).trim();
+      if (jsonStr && jsonStr !== "[DONE]") {
+        try {
+          const piece = extractChunkText(JSON.parse(jsonStr));
+          if (piece) fullText += piece;
+        } catch (_) {}
+      }
+    }
     clearTimeout(tid);
     const clean = fullText.trim();
     return clean ? { ok: true, text: clean } : { ok: false, status: 500, error: "Empty response" };
@@ -214,7 +223,7 @@ async function askTwoModels(key, base64, myRun) {
     if (myRun !== runId) return null;
     statusEl.textContent = "Solving with " + model + "...";
     const isLite = model.includes("lite");
-    const timeoutMs = isLite ? 7500 : 8500;
+    const timeoutMs = isLite ? 8000 : 12000;
     const payload = {
       contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: "image/jpeg", data: base64 } }] }],
       generationConfig: {
@@ -268,10 +277,8 @@ async function askGemini(candidateLuma) {
       statusEl.textContent = "Ready via " + result.model + " (" + box.sw + "x" + box.sh + ")";
     } else {
       statusEl.textContent = result.error;
-      if (!result.fatal) {
-        dirty = true;
-        scheduleRetry(myRun, 2000);
-      }
+      dirty = !result.fatal;
+      if (!result.fatal) scheduleRetry(myRun, 2000);
     }
   } finally {
     if (myRun === runId) busy = false;
@@ -288,20 +295,19 @@ function checkScreen() {
   }
   const stepPct = changedPixelRatio(curr, prevLuma);
   prevLuma = curr;
-  if (stepPct > 2.5) {
+  if (stepPct > (busy ? 12 : 5)) {
     if (busy) cancelActiveRequest();
     dirty = true;
     stableTicks = 0;
+
+
     clearTimeout(retryTimer);
-    statusEl.textContent = "Screen changing (" + stepPct.toFixed(1) + "%)...";
-  } else if (dirty && !busy) {
-    stableTicks++;
-    const diffFromSettled = settledLuma ? changedPixelRatio(curr, settledLuma) : 100;
-    if (stableTicks >= 1 && diffFromSettled > 2) {
-
-
-
-      askGemini(curr);
+statusEl.textContent = "Screen changing (" + stepPct.toFixed(1) + "%)...";
+} else if (dirty && !busy) {
+stableTicks++;
+const diffFromSettled = settledLuma ? changedPixelRatio(curr, settledLuma) : 100;
+if (stableTicks >= 1 && diffFromSettled > 4) {
+askGemini(curr);
 }
 }
 }
